@@ -1,0 +1,39 @@
+name: Sync files
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch files from preview
+        run: |
+          set -euo pipefail
+          B="https://firstsale-i950jd-preview.freebuff.site"
+          T=$(date +%s)
+          fetch() { curl -fsSL "$B$1?t=$T" -o "$2"; }
+          mkdir -p core public test
+          fetch /__sync/core_app.txt core/app.js
+          fetch /__sync/core_auth.txt core/auth.js
+          fetch /__sync/core_crypto.txt core/crypto.js
+          fetch /__sync/core_integrations.txt core/integrations.js
+          fetch /__sync/core_payments.txt core/payments.js
+          fetch /__sync/core_ratelimit.txt core/ratelimit.js
+          fetch /__sync/server.txt server.js
+          fetch /__sync/worker.txt worker.js
+          fetch /__sync/package.json.txt package.json
+          fetch /__sync/README.md.txt README.md
+          fetch /__sync/freebuff-site.json.txt freebuff-site.json
+          fetch /__sync/api.test.mjs.txt test/api.test.mjs
+          fetch /app.js public/app.js
+          fetch /data.js public/data.js
+          fetch /privacy.html public/privacy.html
+          fetch /widget.js public/widget.js
+      - name: Commit and push
+        run: |
+          git config user.name "FirstSale Sync"
+          git config user.email "sync@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Harden auth, secrets, integrations and analytics; add tests"
+          git push
