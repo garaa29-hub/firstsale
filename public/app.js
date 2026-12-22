@@ -972,7 +972,7 @@ document.addEventListener('click', function (e) {
     saveIntegration(el.closest('.int-card'), el, true);
   } else if (a === 'int-delete') {
     const card = el.closest('.int-card');
-    if (card) runAction(el, async function () {
+    if (card && window.confirm(t('intDeleteConfirm'))) runAction(el, async function () {
       await api('/api/integrations/delete', Object.assign(wsAuth(), { provider: card.dataset.provider }));
       await reload();
     });
@@ -1456,7 +1456,7 @@ function viewCrm() {
         return '<article class="lead-card"><div class="row-between"><div><strong>' + esc(l.name || l.contact || "—") + "</strong>" +
           '<p class="muted">' + (l.contact ? esc(l.contact) : "") + (prod ? " · " + esc(prod.name) : "") + " · <strong>" + money(l.value) + "</strong></p></div>" +
           '<select class="status-select st-' + esc(l.status) + '" data-action="crm-status" data-id="' + esc(l.id) + '" aria-label="' + esc(t("statusLabel")) + '">' + statusOpts(l.status) + "</select></div>" +
-          '<p class="small-note">' + esc(t("crmSource")) + ": " + esc(sourceLabel(l.source)) + (l.channel ? " · " + esc(l.channel) : "") +
+          '<p class="small-note">' + esc(t("crmSource")) + ": " + esc(sourceLabel(l.source)) + (l.channel && l.channel !== sourceLabel(l.source) ? " · " + esc(l.channel) : "") +
           (l.nextFollowUp ? " · " + esc(t("crmFollowUp")) + ": <strong>" + esc(l.nextFollowUp) + "</strong>" : "") + "</p>" +
           (l.notes ? '<p class="muted">' + esc(l.notes) + "</p>" : "") +
           '<div class="row-actions"><button class="btn ghost small" data-action="crm-edit" data-id="' + esc(l.id) + '">' + esc(t("edit")) + "</button>" +
@@ -1564,7 +1564,7 @@ const INT_PROVIDERS = [
   { id: "facebook", fields: ["pageId", "accessToken"], secrets: ["accessToken"] }
 ];
 const INT_NAMES = { shopify: "Shopify", woocommerce: "WooCommerce", whatsapp: "WhatsApp", instagram: "Instagram", facebook: "Facebook" };
-const INT_AVAIL = { shopify: "Product and order sync available after a successful test.", woocommerce: "Product and order sync available after a successful test.", whatsapp: "Messages and follow-ups work after a successful test. The webhook needs WHATSAPP_APP_SECRET on the server.", instagram: "Connection check only. Reading or sending Instagram messages and publishing posts are not available.", facebook: "Connection check only. Reading or sending Facebook messages and publishing posts are not available." };
+const INT_AVAIL = { shopify: "Product and order sync available after a successful test. Sync reads every page, keeps old order history, and stops at a safety limit of 40 pages.", woocommerce: "Product and order sync available after a successful test. Sync reads every page, keeps old order history, and stops at a safety limit of 40 pages.", whatsapp: "Messages and follow-ups work after a successful test. The webhook needs WHATSAPP_APP_SECRET on the server.", instagram: "Connection check only. Reading or sending Instagram messages and publishing posts are not available.", facebook: "Connection check only. Reading or sending Facebook messages and publishing posts are not available." };
 
 function viewIntegrations() {
   const canUse = hasFeature("integrations");
@@ -1581,11 +1581,14 @@ function viewIntegrations() {
     const syncNote = cur && cur.lastSync
       ? '<p class="small-note">' + esc(t("intLastSync")) + ": " + esc(String(cur.lastSync.at || "").slice(0, 16).replace("T", " ")) + " · " + esc(cur.lastSync.message || (cur.lastSync.ok ? t("intSyncDone") : t("intSyncFailed"))) + "</p>"
       : "";
+    const waServerOff = prov.id === "whatsapp" && !(appConfig && appConfig.whatsappConfigured);
     return '<article class="card int-card" data-provider="' + esc(prov.id) + '">' +
       '<div class="row-between"><h3>' + esc(cur ? cur.name : INT_NAMES[prov.id] || prov.id) + "</h3>" +
       (cur ? '<span class="badge ' + (cur.status === "connected" ? "ok" : cur.status === "error" ? "bad" : "") + '">' + esc(status) + "</span>" : "") + "</div>" +
       (cur && cur.availability ? '<p class="small-note">' + esc(cur.availability) + "</p>" : (INT_AVAIL[prov.id] ? '<p class="small-note">' + esc(INT_AVAIL[prov.id]) + "</p>" : "")) +
+      (waServerOff ? '<div class="notice warn">' + esc(t("intWhatsAppServerOff")) + "</div>" : "") +
       (cur && cur.lastTest ? '<p class="small-note">' + esc(cur.lastTest) + "</p>" : "") +
+      '<details class="small-note"><summary>' + esc(t("intSetupTitle")) + '</summary><p>' + esc(t("intSetup_" + prov.id)) + "</p></details>" +
       syncNote +
       (!canUse ? '<p class="small-note">' + esc(t("intLocked")) + "</p>" : "") +
       '<div class="stack">' + fields + "</div>" +

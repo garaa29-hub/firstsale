@@ -434,6 +434,32 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
         handled = true;
       }
     }
+  } else if (type === "invoice.paid" || type === "invoice.payment_succeeded") {
+    /* A paid renewal (or a retry after a failed payment) restores an active plan. */
+    const subId = idOf(obj.subscription);
+    const customerId = idOf(obj.customer);
+    if (subId || customerId) {
+      const rows = await store.list("entitlements");
+      const rec = rows.find(function (r) {
+        return (subId && r.subscriptionId === subId) || (customerId && r.customerId === customerId);
+      });
+      if (rec && rec._id) {
+        let status = "active";
+        let plan = rec.plan || "starter";
+        if (subId && isConfigured(env)) {
+          try {
+            const sub = await stripe(env, "GET", "/v1/subscriptions/" + encodeURIComponent(subId));
+            if (sub && sub.status) status = sub.status;
+            const paidPlan = planFromSubscription(env, sub);
+            if (paidPlan) plan = paidPlan;
+          } catch (e) {
+            /* keep active status; the entitlement check will refresh from Stripe later */
+          }
+        }
+        await setRecord(store, rec._id, { status: status, plan: PLANS[plan] ? plan : "starter" });
+        handled = true;
+      }
+    }
   }
 
   await store.put("stripeEvents", eventId, "", { type: type || "", handled: handled, at: new Date().toISOString() });

@@ -3,6 +3,7 @@ import { handleRequest } from "./core/app.js";
 
 function makeStore(env) {
   let ready = null;
+  let readyCounters = null;
   function ensure() {
     if (!ready) {
       ready = env.DB.batch([
@@ -50,6 +51,25 @@ function makeStore(env) {
     async del(tbl, id) {
       await ensure();
       await env.DB.prepare("DELETE FROM kv WHERE tbl = ? AND id = ?").bind(tbl, id).run();
+    },
+    /* Atomic rate-limit hit in one SQL statement, so parallel requests cannot lose counts. */
+    async incr(tbl, id, windowMs, now) {
+      if (tbl !== "rateLimits") throw new Error("incr is only for rateLimits");
+      if (!readyCounters) {
+        readyCounters = env.DB.prepare("CREATE TABLE IF NOT EXISTS rate_counters (id TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL)").run().catch(function (e) {
+          readyCounters = null;
+          throw e;
+        });
+      }
+      await readyCounters;
+      const resetAt = Number(now) + Number(windowMs);
+      const row = await env.DB.prepare(
+        "INSERT INTO rate_counters (id, count, reset_at) VALUES (?1, 1, ?2) " +
+          "ON CONFLICT(id) DO UPDATE SET count = CASE WHEN reset_at <= ?3 THEN 1 ELSE count + 1 END, " +
+          "reset_at = CASE WHEN reset_at <= ?3 THEN ?2 ELSE reset_at END " +
+          "RETURNING count, reset_at"
+      ).bind(id, resetAt, Number(now)).first();
+      return { count: Number(row && row.count) || 1, resetAt: Number(row && row.reset_at) || resetAt };
     }
   };
 }

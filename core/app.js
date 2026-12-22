@@ -11,6 +11,7 @@ import { isEmailConfigured } from "./email.js";
 import { requestLoginCode, verifyLoginCode, accountEmail, createSession, resolveSession, revokeSession, deleteOwnerSessions, newOwner } from "./auth.js";
 import { rateLimit, clientIp } from "./ratelimit.js";
 
+export const PRIVACY_VERSION = "2026-12-22";
 export const TABLE_TABLES = ["products", "leads", "campaigns", "conversations", "agents", "integrations", "usage", "advice", "entitlements", "sessions", "orders", "catalog"];
 const IMPORT_TABLES = ["products", "leads", "campaigns", "conversations", "agents", "integrations", "usage", "advice", "entitlements", "sessions", "orders", "catalog", "identities"];
 
@@ -865,7 +866,7 @@ async function publicChat(ctx, body) {
   const sessionId = str(body.sessionId, 80);
   if (!key || !message || !sessionId) throw new ApiError(400, "bad_input", "Missing chat data.");
   if (body.consent !== true) throw new ApiError(400, "consent", "Consent is required to chat.");
-  await rateLimit(ctx, "public_chat", clientIp(ctx.request), 30, 10 * 60 * 1000);
+  await rateLimit(ctx, "public_chat", clientIp(ctx.request, ctx.env), 30, 10 * 60 * 1000);
   const agents = await ctx.store.list("agents");
   const agent = agents.find(function (a) { return a.key === key; });
   if (!agent || !agent.enabled) throw new ApiError(404, "no_agent", "The chat is not available.");
@@ -915,7 +916,7 @@ async function publicChat(ctx, body) {
 /* ---------- public lead form ---------- */
 async function publicLead(ctx, body) {
   if (body.consent !== true) throw new ApiError(400, "consent", "Consent is required.");
-  await rateLimit(ctx, "public_lead", clientIp(ctx.request), 15, 10 * 60 * 1000);
+  await rateLimit(ctx, "public_lead", clientIp(ctx.request, ctx.env), 15, 10 * 60 * 1000);
   const slug = str(body.slug, 40);
   const type = body.type === "campaign" ? "campaign" : "product";
   const name = str(body.name, 120);
@@ -946,6 +947,7 @@ async function publicLead(ctx, body) {
   if (leadCount >= PLANS[planId].limits.leads) {
     throw new ApiError(403, "lead_limit", "This form is full right now. Please contact the business directly.");
   }
+  const now = new Date().toISOString();
   const lead = {
     id: uid(),
     name: name,
@@ -958,8 +960,11 @@ async function publicLead(ctx, body) {
     value: product ? num(product.price, 0) : 0,
     notes: str(body.message, 700),
     nextFollowUp: "",
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
+    /* Evidence of the consent given on the public form: when and under which policy version. */
+    consentAt: now,
+    consentPrivacyVersion: PRIVACY_VERSION,
+    createdAt: now,
+    updatedAt: now
   };
   await ctx.store.put("leads", lead.id, owner, lead);
 
@@ -1011,7 +1016,9 @@ async function whatsappPost(ctx, request) {
   const header = request.headers.get("x-hub-signature-256") || "";
   const expected = "sha256=" + (await hmacHex(appSecret, raw));
   if (!header || !safeEqual(header, expected)) return json(403, { error: "Bad signature." });
-  await rateLimit(ctx, "whatsapp_webhook", clientIp(ctx.request), 300, 10 * 60 * 1000).catch(function () { /* Meta retries later */ });
+  /* Excess requests get a 429 and are not processed. Meta retries later with backoff, and the limiter
+     counts each retry, so retries cannot create an uncontrolled processing loop. */
+  await rateLimit(ctx, "whatsapp_webhook", clientIp(ctx.request, ctx.env), 300, 10 * 60 * 1000);
   let payload;
   try {
     payload = JSON.parse(raw);
@@ -1179,14 +1186,14 @@ async function handleApi(ctx, pathname) {
     const body = await readJson(req);
     const session = await sessionFrom(ctx, body);
     if (!session) throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
-    await rateLimit(ctx, "auth_request", clientIp(req), 10, 10 * 60 * 1000);
+    await rateLimit(ctx, "auth_request", clientIp(req, ctx.env), 10, 10 * 60 * 1000);
     return json(200, await requestLoginCode(ctx, body, session));
   }
   if (pathname === "/api/auth/verify-code" && method === "POST") {
     const body = await readJson(req);
     const session = await sessionFrom(ctx, body);
     if (!session) throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
-    await rateLimit(ctx, "auth_verify", clientIp(req), 20, 10 * 60 * 1000);
+    await rateLimit(ctx, "auth_verify", clientIp(req, ctx.env), 20, 10 * 60 * 1000);
     return json(200, await verifyLoginCode(ctx, body, session));
   }
   if (pathname === "/api/auth/logout" && method === "POST") {
@@ -1197,7 +1204,7 @@ async function handleApi(ctx, pathname) {
   }
   if (pathname === "/api/session" && method === "POST") {
     const body = await readJson(req);
-    await rateLimit(ctx, "session_new", clientIp(req), 120, 10 * 60 * 1000);
+    await rateLimit(ctx, "session_new", clientIp(req, ctx.env), 120, 10 * 60 * 1000);
     /* Reuse the caller's live session when it exists. Otherwise start a new anonymous workspace. */
     const existing = await sessionFrom(ctx, body);
     if (existing) return json(200, { installId: existing.owner, token: body.token, email: existing.email });
@@ -1365,6 +1372,9 @@ async function handleApi(ctx, pathname) {
         }
       }
       const merged = mergeFields(provider, existingFields || {}, body.fields || {});
+      /* Do not store an empty connection. All listed fields are needed for the connection test. */
+      const missingFields = PROVIDERS[provider].fields.some(function (f) { return !merged[f.k]; });
+      if (missingFields) throw new ApiError(400, "bad_input", "Fill all fields and save first.");
       if (provider === "woocommerce" && merged.storeUrl) {
         const v = validateWooUrl(merged.storeUrl);
         if (!v.ok) throw new ApiError(400, "bad_url", v.message);
@@ -1428,16 +1438,18 @@ async function handleApi(ctx, pathname) {
         updatedAt: now
       });
     }
+    /* Products that were not in this sync are kept but marked inactive. This keeps them
+       for product mapping in old orders, and fully deleted products drop out of the active list. */
     for (const row of oldCatalog) {
       if (row.provider !== provider || !row._id) continue;
-      if (!newCatalogIds[row._id]) await ctx.store.del("catalog", row._id);
+      if (!newCatalogIds[row._id] && row.active !== false) {
+        await ctx.store.put("catalog", row._id, owner, Object.assign({}, row, { active: false, updatedAt: now }));
+      }
     }
-    const newOrderIds = {};
     for (const o of result.orders || []) {
       const ext = String(o.externalId || "").slice(0, 80);
       if (!ext) continue;
       const id = owner + ":" + provider + ":" + ext;
-      newOrderIds[id] = true;
       const prev = oldOrders.find(function (x) { return x._id === id; });
       await ctx.store.put("orders", id, owner, {
         provider: provider,
@@ -1456,17 +1468,16 @@ async function handleApi(ctx, pathname) {
         updatedAt: now
       });
     }
-    /* Orders that disappeared from the store are removed from verified analytics. */
-    for (const row of oldOrders) {
-      if (row.provider !== provider || !row._id) continue;
-      if (!newOrderIds[row._id]) await ctx.store.del("orders", row._id);
-    }
+    /* Orders from earlier syncs are kept, even when a limited sync does not return them.
+       This keeps verified revenue history stable and avoids missing records. */
     existing.lastSync = {
       at: now,
       ok: true,
       message: result.message,
       products: (result.products || []).length,
-      orders: (result.orders || []).length
+      orders: (result.orders || []).length,
+      truncated: !!result.truncated,
+      limited: !!result.truncated
     };
     await ctx.store.put("integrations", owner + ":" + provider, owner, existing);
     return json(200, { ok: true, message: result.message, integration: maskSummary(existing) });

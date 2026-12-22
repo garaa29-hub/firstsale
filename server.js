@@ -5,6 +5,9 @@ const path = require("path");
 
 const PORT = process.env.PORT || 3000;
 const ROOT = path.join(__dirname, "public");
+/* Mark this runtime for the rate limiter. Node trusts the socket address unless TRUST_PROXY is set.
+   TRUST_PROXY=1 means a trusted reverse proxy (for example nginx or Cloudflare) sets the client IP. */
+const APP_ENV = Object.assign({}, process.env, { FIRSTSALE_RUNTIME: "node" });
 const corePromise = import("./core/app.js");
 
 /* Production needs a real LICENSE_SECRET. Outside production, a fixed local dev
@@ -98,6 +101,23 @@ function makeStore() {
         delete db[tbl][id];
         saveDb(db);
       }
+    },
+    /* Atomic rate-limit hit: the read, update and save run with no await in between,
+       so parallel requests on this single Node process cannot lose counts. */
+    async incr(tbl, id, windowMs, now) {
+      const db = loadDb();
+      if (!db[tbl]) db[tbl] = {};
+      const at = Number(now) || Date.now();
+      const row = db[tbl][id];
+      let count = 1;
+      let resetAt = at + Number(windowMs);
+      if (row && row.doc && Number(row.doc.resetAt) > at) {
+        count = Number(row.doc.count || 0) + 1;
+        resetAt = Number(row.doc.resetAt);
+      }
+      db[tbl][id] = { owner: "", doc: { count: count, resetAt: resetAt } };
+      saveDb(db);
+      return { count: count, resetAt: resetAt };
     }
   };
 }
@@ -193,6 +213,8 @@ const server = http.createServer(async function (req, res) {
       const v = req.headers[k];
       if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
     });
+    /* Always overwrite this header with the real socket address so a client cannot spoof its IP. */
+    headers.set("x-firstsale-remote-addr", (req.socket && req.socket.remoteAddress) || "");
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const body = hasBody ? await readBody(req) : undefined;
     const request = new Request("http://" + (req.headers.host || "localhost:" + PORT) + req.url, {
@@ -200,7 +222,7 @@ const server = http.createServer(async function (req, res) {
       headers: headers,
       body: body
     });
-    const out = await handleRequest({ env: process.env, store: makeStore(), files: makeFiles(), request: request });
+    const out = await handleRequest({ env: APP_ENV, store: makeStore(), files: makeFiles(), request: request });
     if (!out) return serveStatic(req, res, urlPath);
     const outHeaders = {};
     out.headers.forEach(function (v, k) {

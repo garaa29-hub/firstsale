@@ -125,7 +125,7 @@ const UI = {
     secureNote: "You pay €5 now, then €5 each month until you cancel. Pro unlocks only after the payment is confirmed.",
     checkingNote: "Checking payment setup…",
     notConnectedStrong: "Payments are not connected yet.",
-    notConnectedNote: "The owner must add <code>STRIPE_SECRET_KEY</code> and <code>STRIPE_PRICE_ID</code> (a €5/month recurring price) to the server settings. Pro stays locked until then.",
+    notConnectedNote: "The owner must add <code>STRIPE_SECRET_KEY</code>, <code>STRIPE_WEBHOOK_SECRET</code> and the plan price IDs (<code>STRIPE_PRICE_STARTER</code>, <code>STRIPE_PRICE_GROWTH</code>, <code>STRIPE_PRICE_BUSINESS</code>) to the server settings. Paid plans stay locked until then.",
     proToolEyebrow: "Pro tool",
     lockedTrackerTitle: "Sales tracker",
     lockedTrackerText: "Add leads, move each one along, and see your money won. This is a Pro tool.",
@@ -282,7 +282,7 @@ const UI = {
     secureNote: "Pagas €5 ahora y luego €5 cada mes hasta que canceles. Pro se desbloquea solo después de confirmar el pago.",
     checkingNote: "Comprobando la configuración de pago…",
     notConnectedStrong: "Los pagos aún no están conectados.",
-    notConnectedNote: "El dueño debe añadir <code>STRIPE_SECRET_KEY</code> y <code>STRIPE_PRICE_ID</code> (un precio recurrente de €5 al mes) a los ajustes del servidor. Pro sigue bloqueado hasta entonces.",
+    notConnectedNote: "El dueño debe añadir <code>STRIPE_SECRET_KEY</code>, <code>STRIPE_WEBHOOK_SECRET</code> y los IDs de precio de los planes (<code>STRIPE_PRICE_STARTER</code>, <code>STRIPE_PRICE_GROWTH</code>, <code>STRIPE_PRICE_BUSINESS</code>) a los ajustes del servidor. Los planes de pago siguen bloqueados hasta entonces.",
     proToolEyebrow: "Herramienta Pro",
     lockedTrackerTitle: "Registro de ventas",
     lockedTrackerText: "Añade contactos, avanza con cada uno y mira el dinero ganado. Es una herramienta Pro.",
@@ -582,6 +582,9 @@ Object.assign(UI.en, {
   intDelete: "Remove",
   intSaved: "Saved",
   intNeedCreds: "You need your own account with each provider to get these keys. Nothing is connected until a test succeeds.",
+  intDeleteConfirm: "Disconnect this integration? Its saved API keys are removed. Synced products and orders stay in your workspace.",
+  intWhatsAppServerOff: "The WhatsApp webhook is not ready on the server. Add WHATSAPP_VERIFY_TOKEN and WHATSAPP_APP_SECRET before customers can send messages.",
+  intSetupTitle: "How to get the keys",
   stripeTitle: "Payments (Stripe)",
   stripeConnected: "Stripe payments are active.",
   stripeNotConnected: "Stripe is not connected. The owner adds Stripe keys on the server.",
@@ -593,7 +596,7 @@ Object.assign(UI.en, {
   planChoose: "Choose {plan} — €{price}/month",
   planCurrentBtn: "Current plan",
   planNotAvailable: "Not available yet",
-  planManageBtn: "Manage or cancel subscription",
+  planManageBtn: "Manage, change or cancel subscription",
   planUsageAi: "AI actions this month",
   planUsageReplies: "Agent replies this month",
   planUsageProducts: "Products",
@@ -649,7 +652,12 @@ Object.assign(UI.en, {
   intField_instagram_igUserId: "Instagram business account ID",
   intField_instagram_accessToken: "Access token",
   intField_facebook_pageId: "Facebook page ID",
-  intField_facebook_accessToken: "Page access token"
+  intField_facebook_accessToken: "Page access token",
+  intSetup_shopify: "In Shopify admin, create a custom app for this store. Give it the read_products and read_orders scopes. Install the app, then copy the Admin API access token. The shop domain looks like your-store.myshopify.com.",
+  intSetup_woocommerce: "In WooCommerce, open Settings > Advanced > REST API and add a key with read access. Copy the consumer key (ck_...) and consumer secret (cs_...). The store URL must start with https:// and use a public domain.",
+  intSetup_whatsapp: "In Meta for Developers, create a WhatsApp Business app. Copy the Phone number ID and a permanent access token. Set the webhook URL from the AI Sales Agent page, subscribe to the messages field, and add WHATSAPP_VERIFY_TOKEN and WHATSAPP_APP_SECRET on the server.",
+  intSetup_instagram: "Create a Meta app, then copy your Instagram business account ID and an access token. Only an account check is available.",
+  intSetup_facebook: "Create a Meta app, then copy your Facebook page ID and page access token. Only a page check is available."
 });
 
 Object.assign(UI.es, {
@@ -868,6 +876,9 @@ Object.assign(UI.es, {
   intDelete: "Quitar",
   intSaved: "Guardado",
   intNeedCreds: "Necesitas tu propia cuenta en cada proveedor para conseguir estas claves. Nada queda conectado hasta que una prueba funcione.",
+  intDeleteConfirm: "¿Desconectar esta integración? Se borran sus claves API guardadas. Los productos y pedidos sincronizados siguen en tu espacio.",
+  intWhatsAppServerOff: "El webhook de WhatsApp no está listo en el servidor. Añade WHATSAPP_VERIFY_TOKEN y WHATSAPP_APP_SECRET antes de que los clientes puedan enviar mensajes.",
+  intSetupTitle: "Cómo conseguir las claves",
   stripeTitle: "Pagos (Stripe)",
   stripeConnected: "Los pagos con Stripe están activos.",
   stripeNotConnected: "Stripe no está conectado. El dueño añade las claves de Stripe en el servidor.",
@@ -879,7 +890,7 @@ Object.assign(UI.es, {
   planChoose: "Elegir {plan} — €{price}/mes",
   planCurrentBtn: "Plan actual",
   planNotAvailable: "Aún no disponible",
-  planManageBtn: "Gestionar o cancelar suscripción",
+  planManageBtn: "Gestionar, cambiar o cancelar suscripción",
   planUsageAi: "Acciones de IA este mes",
   planUsageReplies: "Respuestas del agente este mes",
   planUsageProducts: "Productos",
@@ -935,7 +946,12 @@ Object.assign(UI.es, {
   intField_instagram_igUserId: "ID de la cuenta profesional de Instagram",
   intField_instagram_accessToken: "Token de acceso",
   intField_facebook_pageId: "ID de la página de Facebook",
-  intField_facebook_accessToken: "Token de acceso de la página"
+  intField_facebook_accessToken: "Token de acceso de la página",
+  intSetup_shopify: "En el panel de Shopify, crea una app personalizada para esta tienda. Dale los permisos read_products y read_orders. Instala la app y copia el token de acceso de la API de administración. El dominio tiene la forma tu-tienda.myshopify.com.",
+  intSetup_woocommerce: "En WooCommerce, abre Ajustes > Avanzado > REST API y crea una clave con permiso de lectura. Copia la clave de consumidor (ck_...) y el secreto de consumidor (cs_...). La URL debe empezar por https:// y usar un dominio público.",
+  intSetup_whatsapp: "En Meta for Developers, crea una app de WhatsApp Business. Copia el ID del número de teléfono y un token de acceso permanente. Configura la URL del webhook que aparece en la página del Agente de ventas IA, suscribe el campo messages y añade WHATSAPP_VERIFY_TOKEN y WHATSAPP_APP_SECRET en el servidor.",
+  intSetup_instagram: "Crea una app de Meta y copia el ID de tu cuenta profesional de Instagram y un token de acceso. Solo está disponible la comprobación de cuenta.",
+  intSetup_facebook: "Crea una app de Meta y copia el ID de tu página de Facebook y su token de acceso. Solo está disponible la comprobación de página."
 });
 
 Object.assign(UI.es.errors, {
@@ -944,6 +960,7 @@ Object.assign(UI.es.errors, {
   "AI service error": "Error del servicio de IA.",
   "The AI returned an empty answer. Try again.": "La IA devolvió una respuesta vacía. Inténtalo de nuevo.",
   "The AI answer could not be read. Try again.": "No se pudo leer la respuesta de la IA. Inténtalo de nuevo.",
+  "Fill all fields and save first.": "Rellena todos los campos y guarda primero.",
   "Customer research needs the Starter plan or higher. Open Billing to upgrade.": "La investigación de clientes necesita el plan Starter o superior. Abre Facturación para mejorar.",
   "AI advice needs the Starter plan or higher. Open Billing to upgrade.": "Los consejos con IA necesitan el plan Starter o superior. Abre Facturación para mejorar.",
   "Integrations need the Starter plan or higher. Open Billing to upgrade.": "Las integraciones necesitan el plan Starter o superior. Abre Facturación para mejorar.",

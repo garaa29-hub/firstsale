@@ -2,8 +2,9 @@
 // External services (Stripe, Resend, Meta, Shopify, WooCommerce, AI) are mocked with fetch routing.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handleRequest } from "../core/app.js";
+import { handleRequest, PRIVACY_VERSION } from "../core/app.js";
 import { hmacHex } from "../core/crypto.js";
+import { clientIp } from "../core/ratelimit.js";
 
 const net = {};
 function resetNet() {
@@ -11,6 +12,9 @@ function resetNet() {
   net.waSent = [];
   net.stripe = { sessions: new Map(), subs: new Map(), deletes: [], failDelete: false, portalCalls: 0, buyerEmail: "buyer@example.com" };
   net.aiCalls = 0;
+  net.shopifyPaged = false;
+  net.shopifyOmit = false;
+  net.wooPaged = false;
 }
 
 function resp(status, obj, headers) {
@@ -108,6 +112,15 @@ globalThis.fetch = async function (url, init) {
   if (u.hostname === "test-store.myshopify.com") {
     if (u.pathname.endsWith("/shop.json")) return resp(200, { shop: { name: "Test Store" } });
     if (u.pathname.endsWith("/products.json")) {
+      if (net.shopifyPaged) {
+        const token = u.searchParams.get("page_token");
+        if (!token) {
+          return resp(200, { products: [{ id: 111, title: "Widget", handle: "widget", status: "active", variants: [{ price: "20.00" }] }] }, {
+            link: '<https://test-store.myshopify.com/admin/api/2024-10/products.json?limit=250&page_token=p2>; rel="next"'
+          });
+        }
+        return resp(200, { products: [{ id: 222, title: "Gadget", handle: "gadget", status: "draft", variants: [{ price: "5.50" }] }] });
+      }
       return resp(200, {
         products: [
           { id: 111, title: "Widget", handle: "widget", status: "active", variants: [{ price: "20.00" }] },
@@ -116,6 +129,24 @@ globalThis.fetch = async function (url, init) {
       });
     }
     if (u.pathname.endsWith("/orders.json")) {
+      if (net.shopifyPaged) {
+        const token = u.searchParams.get("page_token");
+        if (!token) {
+          return resp(200, { orders: [
+            { id: 9001, name: "#1001", created_at: "2026-12-01T10:00:00Z", financial_status: "paid", total_price: "100.50", currency: "EUR", customer: { email: "ana@example.com" }, line_items: [{ product_id: 111, title: "Widget", quantity: 2 }] }
+          ] }, {
+            link: '<https://test-store.myshopify.com/admin/api/2024-10/orders.json?status=any&limit=250&page_token=p2>; rel="next"'
+          });
+        }
+        return resp(200, { orders: [
+          { id: 9002, name: "#1002", created_at: "2026-12-02T10:00:00Z", financial_status: "pending", total_price: "50.00", currency: "EUR", customer: { email: "bob@example.com" }, line_items: [{ product_id: 222, title: "Gadget", quantity: 1 }] }
+        ] });
+      }
+      if (net.shopifyOmit) {
+        return resp(200, { orders: [
+          { id: 9001, name: "#1001", created_at: "2026-12-01T10:00:00Z", financial_status: "paid", total_price: "100.50", currency: "EUR", customer: { first_name: "Ana", last_name: "Ruiz", email: "ana@example.com" }, line_items: [{ product_id: 111, title: "Widget", quantity: 2 }] }
+        ] });
+      }
       return resp(200, {
         orders: [
           { id: 9001, name: "#1001", created_at: "2026-12-01T10:00:00Z", financial_status: "paid", total_price: "100.50", currency: "EUR", customer: { first_name: "Ana", last_name: "Ruiz", email: "ana@example.com" }, line_items: [{ product_id: 111, title: "Widget", quantity: 2 }] },
@@ -128,9 +159,21 @@ globalThis.fetch = async function (url, init) {
   if (u.hostname === "woo.example.com") {
     if (u.pathname === "/wp-json/wc/v3/products" && u.searchParams.get("per_page") === "1") return resp(200, []);
     if (u.pathname === "/wp-json/wc/v3/products") {
+      if (net.wooPaged) {
+        const page = Number(u.searchParams.get("page") || 1);
+        const row = page === 1 ? { id: 501, name: "Woo Shirt", price: "30.00", permalink: "https://woo.example.com/p/501", status: "publish" } : { id: 502, name: "Woo Hat", price: "12.00", permalink: "https://woo.example.com/p/502", status: "publish" };
+        return resp(200, [row], { "x-wp-totalpages": "2" });
+      }
       return resp(200, [{ id: 501, name: "Woo Shirt", price: "30.00", permalink: "https://woo.example.com/p/501", status: "publish" }]);
     }
     if (u.pathname === "/wp-json/wc/v3/orders") {
+      if (net.wooPaged) {
+        const page = Number(u.searchParams.get("page") || 1);
+        const row = page === 1
+          ? { id: 7001, number: "7001", date_created: "2026-12-03T10:00:00Z", status: "processing", paid: true, total: "30.00", currency: "EUR", billing: { first_name: "Eva", last_name: "", email: "eva@example.com" }, line_items: [{ product_id: 501, name: "Woo Shirt", quantity: 1 }] }
+          : { id: 7003, number: "7003", date_created: "2026-12-05T10:00:00Z", status: "completed", paid: true, total: "12.00", currency: "EUR", billing: { email: "sol@example.com" }, line_items: [{ product_id: 502, name: "Woo Hat", quantity: 1 }] };
+        return resp(200, [row], { "x-wp-totalpages": "2" });
+      }
       return resp(200, [
         { id: 7001, number: "7001", date_created: "2026-12-03T10:00:00Z", status: "processing", paid: true, total: "30.00", currency: "EUR", billing: { first_name: "Eva", last_name: "", email: "eva@example.com" }, line_items: [{ product_id: 501, name: "Woo Shirt", quantity: 1 }] },
         { id: 7002, number: "7002", date_created: "2026-12-04T10:00:00Z", status: "pending", paid: false, total: "12.00", currency: "EUR", billing: { email: "no@example.com" }, line_items: [] }
@@ -216,7 +259,7 @@ function makeHarness(envOver) {
   async function call(method, path, body, opts) {
     opts = opts || {};
     const headers = Object.assign(
-      { "content-type": "application/json", "x-forwarded-for": opts.ip || "10.0.0." + (++ipCounter % 200) },
+      { "content-type": "application/json", "cf-connecting-ip": opts.ip || "10.0.0." + (++ipCounter % 200) },
       opts.headers || {}
     );
     const init = { method: method, headers: headers };
@@ -669,6 +712,14 @@ test("public pages, lead consent and website chat consent work", async function 
   assert.ok(savedLead);
   assert.equal(savedLead.source, "product");
   assert.equal(savedLead.productId, p.id);
+  /* Consent evidence: timestamp and privacy-policy version are stored with the lead. */
+  assert.match(savedLead.consentAt, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(savedLead.consentPrivacyVersion, PRIVACY_VERSION);
+  /* Editing the lead from the CRM keeps the consent evidence. */
+  const edit = await h.call("POST", "/api/leads/save", await authBody(s, { lead: { id: savedLead.id, name: "Ana", contact: "ana@example.com", status: "contacted", notes: "Called" } }));
+  assert.equal(edit.status, 200);
+  assert.equal(edit.data.lead.consentAt, savedLead.consentAt);
+  assert.equal(edit.data.lead.consentPrivacyVersion, PRIVACY_VERSION);
 
   /* Image upload and file serving. */
   const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -757,6 +808,12 @@ test("Shopify sync stores products and orders; only paid orders count as verifie
   assert.equal(sync.data.ok, true);
   assert.equal(sync.data.integration.lastSync.products, 2);
   assert.equal(sync.data.integration.lastSync.orders, 2);
+  /* A second sync updates the same rows and does not create duplicates. */
+  const sync2 = await h.call("POST", "/api/integrations/sync", await authBody(s, { provider: "shopify" }));
+  assert.equal(sync2.status, 200);
+  assert.equal(sync2.data.ok, true);
+  assert.equal((await h.store.list("catalog", s.owner)).length, 2, "repeated sync keeps 2 catalog rows");
+  assert.equal((await h.store.list("orders", s.owner)).length, 2, "repeated sync keeps 2 order rows");
 
   const ws = await h.call("POST", "/api/data", await authBody(s));
   const t = ws.data.stats.totals;
@@ -795,6 +852,210 @@ test("Shopify sync stores products and orders; only paid orders count as verifie
   assert.equal(woo.orders.length, 2);
   assert.equal(woo.orders[0].paid, true);
   assert.equal(woo.orders[1].paid, false);
+  assert.equal(woo.truncated, false);
+  assert.equal(woo.limited, false);
+});
+
+test("store sync reads every page (Shopify cursor and WooCommerce pages) and keeps old order history", async function () {
+  resetNet();
+  const { syncProvider } = await import("../core/integrations.js");
+  /* Shopify: two product pages and two order pages through the Link cursor. */
+  net.shopifyPaged = true;
+  const shop = await syncProvider("shopify", { shopDomain: "test-store.myshopify.com", accessToken: "shpat_test" });
+  assert.equal(shop.ok, true);
+  assert.equal(shop.products.length, 2, "both product pages are read");
+  assert.equal(shop.orders.length, 2, "both order pages are read");
+  assert.equal(shop.products[0].externalId, "111");
+  assert.equal(shop.products[1].externalId, "222");
+  assert.equal(shop.truncated, false);
+  assert.match(shop.message, /Synced 2 products and 2 orders/);
+
+  /* WooCommerce: two product pages and two order pages through page numbers. */
+  net.shopifyPaged = false;
+  net.wooPaged = true;
+  const woo = await syncProvider("woocommerce", { storeUrl: "https://woo.example.com", consumerKey: "ck_test", consumerSecret: "cs_test" });
+  assert.equal(woo.ok, true);
+  assert.equal(woo.products.length, 2);
+  assert.equal(woo.orders.length, 2);
+  assert.equal(woo.products[1].title, "Woo Hat");
+  assert.equal(woo.orders[1].id, undefined);
+  assert.equal(woo.orders[1].externalId, "7003");
+  assert.equal(woo.truncated, false);
+  net.wooPaged = false;
+
+  /* Full sync stores both orders; a later sync that returns only one order keeps the other. */
+  const h = makeHarness();
+  const s = await makePaid(h, "starter");
+  await h.call("POST", "/api/integrations/save", await authBody(s, { provider: "shopify", fields: { shopDomain: "test-store.myshopify.com", accessToken: "shpat_test" } }));
+  await h.call("POST", "/api/integrations/test", await authBody(s, { provider: "shopify" }));
+  const first = await h.call("POST", "/api/integrations/sync", await authBody(s, { provider: "shopify" }));
+  assert.equal(first.status, 200);
+  assert.equal((await h.store.list("orders", s.owner)).length, 2);
+  net.shopifyOmit = true;
+  const second = await h.call("POST", "/api/integrations/sync", await authBody(s, { provider: "shopify" }));
+  assert.equal(second.status, 200);
+  const orders = await h.store.list("orders", s.owner);
+  assert.equal(orders.length, 2, "order 9002 from the first sync is kept when the next sync does not return it");
+  assert.equal(orders.filter(function (o) { return o.externalId === "9002"; })[0].paid, false);
+  const ws = await h.call("POST", "/api/data", await authBody(s));
+  assert.equal(ws.data.stats.totals.verifiedOrders, 1);
+  assert.equal(ws.data.stats.totals.unverifiedOrders, 1);
+  assert.equal(ws.data.stats.totals.verifiedRevenueCents, 10050);
+  /* A product that is missing from a later sync is marked inactive, not deleted. */
+  await h.call("POST", "/api/integrations/sync", await authBody(s, { provider: "shopify" }));
+  const catalog = await h.store.list("catalog", s.owner);
+  assert.equal(catalog.filter(function (c) { return c.active === false; }).length, 1);
+  net.shopifyOmit = false;
+});
+
+test("rate limiter counts parallel hits atomically", async function () {
+  resetNet();
+  const h = makeHarness();
+  const s = await newSession(h);
+  const ip = "203.0.113.9";
+  /* Fill 9 of 10 allowed auth-code requests for this IP. */
+  await h.store.put("rateLimits", "rl:auth_request:" + ip, "", { count: 9, resetAt: Date.now() + 10 * 60 * 1000 });
+  const calls = [];
+  for (let i = 0; i < 10; i++) {
+    calls.push(
+      h.call("POST", "/api/auth/request-code", await authBody(s, { email: "parallel" + i + "@example.com", lang: "en" }), { ip: ip })
+    );
+  }
+  const results = await Promise.all(calls);
+  const ok = results.filter(function (r) { return r.status === 200; }).length;
+  const limited = results.filter(function (r) { return r.status === 429; }).length;
+  assert.equal(ok, 1, "only the one remaining slot is given out");
+  assert.equal(limited, 9);
+  const doc = await h.store.get("rateLimits", "rl:auth_request:" + ip);
+  assert.equal(doc.count, 19, "the stored count matches the exact number of hits (9 seeded + 10 parallel)");
+});
+
+test("Stripe lifecycle: failed payment pauses the plan, paid invoice restores it, subscription update changes the plan", async function () {
+  resetNet();
+  const h = makeHarness();
+  const s = await makePaid(h, "starter");
+  const subId = (await h.store.get("entitlements", s.owner)).subscriptionId;
+  const ent = await h.store.get("entitlements", s.owner);
+  net.stripe.subs.get(subId).status = "past_due";
+  const failed = JSON.stringify({ id: "evt_fail_1", type: "invoice.payment_failed", data: { object: { id: "in_1", subscription: subId, customer: ent.customerId } } });
+  const w1 = await h.call("POST", "/api/stripe/webhook", failed, { headers: { "stripe-signature": await signStripe(failed, "whsec_unit_test") } });
+  assert.equal(w1.status, 200);
+  assert.equal(w1.data.handled, true);
+  let ws = await h.call("POST", "/api/data", await authBody(s));
+  assert.equal(ws.data.plan.id, "free");
+  assert.equal(ws.data.plan.status, "past_due");
+
+  /* Paid renewal restores the active plan. */
+  net.stripe.subs.get(subId).status = "active";
+  const paid = JSON.stringify({ id: "evt_paid_1", type: "invoice.paid", data: { object: { id: "in_2", subscription: subId, customer: ent.customerId, paid: true } } });
+  const w2 = await h.call("POST", "/api/stripe/webhook", paid, { headers: { "stripe-signature": await signStripe(paid, "whsec_unit_test") } });
+  assert.equal(w2.status, 200);
+  assert.equal(w2.data.handled, true);
+  const rec1 = await h.store.get("entitlements", s.owner);
+  assert.equal(rec1.status, "active");
+  assert.equal(rec1.status, "active");
+  assert.equal(rec1.plan, "starter");
+  /* Duplicate invoice event is ignored. */
+  const w2b = await h.call("POST", "/api/stripe/webhook", paid, { headers: { "stripe-signature": await signStripe(paid, "whsec_unit_test") } });
+  assert.equal(w2b.data.duplicate, true);
+
+  /* Upgrade through subscription.update: the plan changes to Growth on the server. */
+  const sub = net.stripe.subs.get(subId);
+  sub.items.data[0].price.id = "price_growth";
+  const upd = JSON.stringify({ id: "evt_upd_1", type: "customer.subscription.updated", data: { object: sub } });
+  const w3 = await h.call("POST", "/api/stripe/webhook", upd, { headers: { "stripe-signature": await signStripe(upd, "whsec_unit_test") } });
+  assert.equal(w3.data.handled, true);
+  ws = await h.call("POST", "/api/data", await authBody(s));
+  assert.equal(ws.data.plan.id, "growth");
+  assert.equal(ws.data.plan.status, "active");
+  assert.equal(ws.data.plan.limits.products, 25);
+
+  /* Cancellation removes paid access. */
+  const del = JSON.stringify({ id: "evt_del_1", type: "customer.subscription.deleted", data: { object: Object.assign({}, sub, { status: "canceled" }) } });
+  const w4 = await h.call("POST", "/api/stripe/webhook", del, { headers: { "stripe-signature": await signStripe(del, "whsec_unit_test") } });
+  assert.equal(w4.data.handled, true);
+  const rec2 = await h.store.get("entitlements", s.owner);
+  assert.equal(rec2.status, "canceled");
+});
+
+test("rate-limit IP trust: Worker uses CF-Connecting-IP; Node ignores spoofed headers unless TRUST_PROXY is set", async function () {
+  resetNet();
+  const workerReq = new Request("https://app.test/x", { headers: { "cf-connecting-ip": "203.0.113.5", "x-forwarded-for": "1.2.3.4" } });
+  assert.equal(clientIp(workerReq, {}), "203.0.113.5");
+  const workerSpoof = new Request("https://app.test/x", { headers: { "x-forwarded-for": "1.2.3.4" } });
+  assert.equal(clientIp(workerSpoof, {}), "unknown", "Worker ignores X-Forwarded-For from the client");
+
+  const nodeEnv = { FIRSTSALE_RUNTIME: "node" };
+  const spoof = new Request("https://app.test/x", { headers: { "cf-connecting-ip": "203.0.113.5", "x-forwarded-for": "1.2.3.4", "x-firstsale-remote-addr": "198.51.100.9" } });
+  assert.equal(clientIp(spoof, nodeEnv), "198.51.100.9", "Node uses the socket address and ignores spoofed headers");
+  const direct = new Request("https://app.test/x", { headers: { "x-forwarded-for": "1.2.3.4", "x-firstsale-remote-addr": "198.51.100.9" } });
+  assert.equal(clientIp(direct, nodeEnv), "198.51.100.9");
+
+  const proxyEnv = { FIRSTSALE_RUNTIME: "node", TRUST_PROXY: "1" };
+  const proxied = new Request("https://app.test/x", { headers: { "x-forwarded-for": "1.2.3.4, 198.51.100.9", "x-firstsale-remote-addr": "127.0.0.1" } });
+  assert.equal(clientIp(proxied, proxyEnv), "198.51.100.9", "trusted proxy: right-most hop added by the proxy");
+  const cfProxied = new Request("https://app.test/x", { headers: { "cf-connecting-ip": "203.0.113.5", "x-forwarded-for": "1.2.3.4" } });
+  assert.equal(clientIp(cfProxied, proxyEnv), "203.0.113.5");
+});
+
+test("WhatsApp webhook returns 429 on excess requests and does not process them", async function () {
+  resetNet();
+  const h = makeHarness();
+  const s = await makePaid(h, "starter");
+  await h.call("POST", "/api/integrations/save", await authBody(s, { provider: "whatsapp", fields: { phoneNumberId: "123", accessToken: "wa_token" } }));
+  await h.call("POST", "/api/integrations/test", await authBody(s, { provider: "whatsapp" }));
+  await h.call("POST", "/api/agent/save", await authBody(s, { settings: { enabled: true, businessName: "Shop", lang: "en" } }));
+  /* Fill the window for one IP. */
+  await h.store.put("rateLimits", "rl:whatsapp_webhook:203.0.113.77", "", { count: 300, resetAt: Date.now() + 10 * 60 * 1000 });
+  const raw = waPayload(s.owner, "123", "wamid.ratelimit", "STOP");
+  const res = await h.call("POST", "/api/whatsapp/webhook", raw, {
+    ip: "203.0.113.77",
+    headers: { "x-hub-signature-256": await waSig(raw, "wa_app_secret_value") }
+  });
+  assert.equal(res.status, 429);
+  assert.equal(res.data.code, "rate_limited");
+  assert.equal(net.waSent.length, 0, "no reply sent for a rate-limited webhook");
+  const convs = await h.store.list("conversations", s.owner);
+  assert.equal(convs.length, 0, "message was not processed");
+});
+
+test("integration onboarding rejects empty saves, and disconnect/reconnect works", async function () {
+  resetNet();
+  const h = makeHarness();
+  const s = await makePaid(h, "starter");
+  const empty = await h.call("POST", "/api/integrations/save", await authBody(s, { provider: "shopify", fields: { shopDomain: "", accessToken: "" } }));
+  assert.equal(empty.status, 400);
+  assert.equal(empty.data.error, "Fill all fields and save first.");
+  let ws = await h.call("POST", "/api/data", await authBody(s));
+  assert.equal(ws.data.integrations.length, 0, "an empty integration is not stored");
+
+  const save = await h.call("POST", "/api/integrations/save", await authBody(s, { provider: "shopify", fields: { shopDomain: "test-store.myshopify.com", accessToken: "shpat_test" } }));
+  assert.equal(save.status, 200);
+  assert.equal(save.data.integration.status, "saved");
+  const test = await h.call("POST", "/api/integrations/test", await authBody(s, { provider: "shopify" }));
+  assert.equal(test.data.ok, true);
+  assert.equal(test.data.integration.status, "connected");
+
+  /* A failed test marks the connection as failed until a new test passes. */
+  resetNet();
+  const badTest = await h.call("POST", "/api/integrations/test", await authBody(s, { provider: "woocommerce" }));
+  assert.equal(badTest.status, 400, "testing an unsaved provider fails clearly");
+
+  const del = await h.call("POST", "/api/integrations/delete", await authBody(s, { provider: "shopify" }));
+  assert.equal(del.status, 200);
+  ws = await h.call("POST", "/api/data", await authBody(s));
+  assert.equal(ws.data.integrations.length, 0, "disconnect removes the saved connection");
+
+  /* Reconnect with new keys, test, and sync again. */
+  await h.call("POST", "/api/integrations/save", await authBody(s, { provider: "shopify", fields: { shopDomain: "test-store.myshopify.com", accessToken: "shpat_new" } }));
+  const t2 = await h.call("POST", "/api/integrations/test", await authBody(s, { provider: "shopify" }));
+  assert.equal(t2.data.ok, true);
+  const sync = await h.call("POST", "/api/integrations/sync", await authBody(s, { provider: "shopify" }));
+  assert.equal(sync.data.ok, true);
+  ws = await h.call("POST", "/api/data", await authBody(s));
+  assert.equal(ws.data.integrations[0].status, "connected");
+  assert.equal(ws.data.integrations[0].lastSync.ok, true);
+  assert.equal(ws.data.stats.totals.syncedProducts, 2);
 });
 
 test("Instagram and Facebook say clearly that messaging is not available", async function () {

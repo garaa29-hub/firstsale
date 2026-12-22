@@ -5,6 +5,94 @@ import { ApiError } from "./errors.js";
 
 const GRAPH = "https://graph.facebook.com/v21.0";
 const TIMEOUT_MS = 10000;
+/* Safety cap on pages per sync. Shopify allows 250 items per page and WooCommerce 100.
+   A normal store syncs all pages; the cap stops a huge store from timing out a request. */
+const MAX_PAGES = 40;
+
+function syncMessage(provider, products, orders, truncated) {
+  if (truncated) {
+    return {
+      message: "Synced " + products + " products and " + orders + " orders from " + provider + ". The store has more pages than one sync can read (safety limit: " + MAX_PAGES + " pages). Run sync again later; old records are kept.",
+      truncated: true,
+      products: products,
+      orders: orders
+    };
+  }
+  return {
+    message: "Synced " + products + " products and " + orders + " orders from " + provider + ".",
+    truncated: false,
+    products: products,
+    orders: orders
+  };
+}
+
+function nextLink(header) {
+  const m = /<([^>]+)>;\s*rel="?next"?/i.exec(String(header || ""));
+  return m ? m[1] : "";
+}
+
+function samePublicHost(url, host) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && u.hostname.toLowerCase() === host && !isPrivateHost(u.hostname);
+  } catch (e) {
+    return false;
+  }
+}
+
+/* Reads every page of a Shopify list endpoint through the Link: rel="next" cursor.
+   Returns { ok, status, items, truncated }. */
+async function shopifyList(url, headers) {
+  const items = [];
+  const host = new URL(url).hostname.toLowerCase();
+  let next = url;
+  let pages = 0;
+  let truncated = false;
+  while (next && pages < MAX_PAGES) {
+    if (pages > 0 && !samePublicHost(next, host)) throw new Error("unsafe_redirect");
+    const res = await safeFetch(next, { headers: headers });
+    if (!res.ok) return { ok: false, status: res.status, items: items, truncated: false };
+    const data = await res.json().catch(function () { return {}; });
+    const key = data && Array.isArray(data.products) ? "products" : data && Array.isArray(data.orders) ? "orders" : "";
+    if (key) {
+      for (const row of data[key]) items.push(row);
+    }
+    next = nextLink(res.headers.get("link"));
+    pages += 1;
+    if (next && pages >= MAX_PAGES) truncated = true;
+  }
+  return { ok: true, status: 200, items: items, truncated: truncated };
+}
+
+/* Reads every page of a WooCommerce list endpoint (page 1..N, X-WP-TotalPages or short page ends it).
+   Returns { ok, status, items, truncated }. */
+async function wooList(baseUrl, headers) {
+  const items = [];
+  let pages = 0;
+  let truncated = false;
+  let totalPages = 0;
+  while (pages < MAX_PAGES) {
+    const page = pages + 1;
+    const u = new URL(baseUrl);
+    u.searchParams.set("per_page", "100");
+    u.searchParams.set("page", String(page));
+    const res = await safeFetch(u.toString(), { headers: headers });
+    if (!res.ok) return { ok: false, status: res.status, items: items, truncated: false };
+    const data = await res.json().catch(function () { return []; });
+    const list = Array.isArray(data) ? data : [];
+    for (const row of list) items.push(row);
+    pages += 1;
+    const hdr = Number(res.headers.get("x-wp-totalpages") || 0);
+    if (hdr > 0) totalPages = hdr;
+    if (totalPages) {
+      if (pages >= totalPages) break;
+    } else if (list.length < 100) {
+      break;
+    }
+    if (pages >= MAX_PAGES) truncated = true;
+  }
+  return { ok: true, status: 200, items: items, truncated: truncated };
+}
 
 /* ---------- safe outbound HTTP ---------- */
 
@@ -110,10 +198,9 @@ export const PROVIDERS = {
       if (!domain || !f.accessToken) return { ok: false, message: "Save and test the Shopify connection first." };
       const headers = { "X-Shopify-Access-Token": String(f.accessToken) };
       const base = "https://" + domain + "/admin/api/2024-10";
-      const pRes = await safeFetch(base + "/products.json?limit=100&fields=id,title,handle,status,variants,images", { headers: headers });
-      if (!pRes.ok) return { ok: false, message: "Shopify refused the product request (status " + pRes.status + "). Check read_products scope." };
-      const pData = await pRes.json().catch(function () { return {}; });
-      const products = (Array.isArray(pData.products) ? pData.products : []).map(function (p) {
+      const pList = await shopifyList(base + "/products.json?limit=250&fields=id,title,handle,status,variants,images", headers);
+      if (!pList.ok) return { ok: false, message: "Shopify refused the product request (status " + pList.status + "). Check read_products scope." };
+      const products = pList.items.map(function (p) {
         const prices = (Array.isArray(p.variants) ? p.variants : []).map(function (v) { return Number(v.price); }).filter(function (n) { return Number.isFinite(n); });
         return {
           externalId: String(p.id),
@@ -124,10 +211,9 @@ export const PROVIDERS = {
           active: p.status === "active"
         };
       });
-      const oRes = await safeFetch(base + "/orders.json?status=any&limit=100&fields=id,name,number,created_at,financial_status,total_price,currency,customer,line_items", { headers: headers });
-      if (!oRes.ok) return { ok: false, message: "Shopify refused the order request (status " + oRes.status + "). Check read_orders scope." };
-      const oData = await oRes.json().catch(function () { return {}; });
-      const orders = (Array.isArray(oData.orders) ? oData.orders : []).map(function (o) {
+      const oList = await shopifyList(base + "/orders.json?status=any&limit=250&fields=id,name,number,created_at,financial_status,total_price,currency,customer,line_items", headers);
+      if (!oList.ok) return { ok: false, message: "Shopify refused the order request (status " + oList.status + "). Check read_orders scope." };
+      const orders = oList.items.map(function (o) {
         const c = o.customer || {};
         return {
           externalId: String(o.id),
@@ -144,7 +230,8 @@ export const PROVIDERS = {
           })
         };
       });
-      return { ok: true, message: "Synced " + products.length + " products and " + orders.length + " orders from Shopify.", products: products, orders: orders };
+      const msg = syncMessage("Shopify", products.length, orders.length, pList.truncated || oList.truncated);
+      return { ok: true, message: msg.message, truncated: msg.truncated, limited: msg.truncated, products: products, orders: orders };
     }
   },
   woocommerce: {
@@ -169,10 +256,9 @@ export const PROVIDERS = {
       if (!v.ok || !f.consumerKey || !f.consumerSecret) return { ok: false, message: "Save and test the WooCommerce connection first." };
       const auth = "Basic " + btoa(String(f.consumerKey) + ":" + String(f.consumerSecret));
       const headers = { Authorization: auth };
-      const pRes = await safeFetch(v.url + "/wp-json/wc/v3/products?per_page=100&status=any", { headers: headers });
-      if (!pRes.ok) return { ok: false, message: "WooCommerce refused the product request (status " + pRes.status + "). Check the key permissions." };
-      const pData = await pRes.json().catch(function () { return []; });
-      const products = (Array.isArray(pData) ? pData : []).map(function (p) {
+      const pList = await wooList(v.url + "/wp-json/wc/v3/products?status=any", headers);
+      if (!pList.ok) return { ok: false, message: "WooCommerce refused the product request (status " + pList.status + "). Check the key permissions." };
+      const products = pList.items.map(function (p) {
         return {
           externalId: String(p.id),
           title: String(p.name || "").slice(0, 300),
@@ -182,10 +268,9 @@ export const PROVIDERS = {
           active: p.status === "publish"
         };
       });
-      const oRes = await safeFetch(v.url + "/wp-json/wc/v3/orders?per_page=100&status=any", { headers: headers });
-      if (!oRes.ok) return { ok: false, message: "WooCommerce refused the order request (status " + oRes.status + "). Check the key permissions." };
-      const oData = await oRes.json().catch(function () { return []; });
-      const orders = (Array.isArray(oData) ? oData : []).map(function (o) {
+      const oList = await wooList(v.url + "/wp-json/wc/v3/orders?status=any", headers);
+      if (!oList.ok) return { ok: false, message: "WooCommerce refused the order request (status " + oList.status + "). Check the key permissions." };
+      const orders = oList.items.map(function (o) {
         const b = o.billing || {};
         return {
           externalId: String(o.id),
@@ -202,7 +287,8 @@ export const PROVIDERS = {
           })
         };
       });
-      return { ok: true, message: "Synced " + products.length + " products and " + orders.length + " orders from WooCommerce.", products: products, orders: orders };
+      const msg = syncMessage("WooCommerce", products.length, orders.length, pList.truncated || oList.truncated);
+      return { ok: true, message: msg.message, truncated: msg.truncated, limited: msg.truncated, products: products, orders: orders };
     }
   },
   whatsapp: {
