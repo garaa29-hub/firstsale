@@ -127,6 +127,17 @@ function money(n) {
   return "€" + v.toLocaleString(loc, whole ? {} : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+/* Verified revenue comes only from paid orders synced from a connected store.
+   It is shown in cents so the numbers stay exact. */
+function verifiedMoney(cents, currency) {
+  const v = (Number(cents) || 0) / 100;
+  if (currency && currency !== "EUR") {
+    if (currency === "MIXED") return v.toFixed(2) + " " + t("mixedCurrency");
+    return v.toFixed(2) + " " + currency;
+  }
+  return money(v);
+}
+
 function fill(s) {
   const b = state.biz;
   return String(s)
@@ -310,7 +321,7 @@ function viewHome() {
     (ws ? '<div class="stat-row four">' +
       '<div class="stat"><span>' + esc(t("statPlanDone")) + "</span><strong>" + doneCount + " / 7</strong></div>" +
       '<div class="stat"><span>' + esc(t("insEnquiries")) + "</span><strong>" + ws.stats.totals.leads + "</strong></div>" +
-      '<div class="stat"><span>' + esc(t("dashRevenue")) + "</span><strong>" + money(ws.stats.totals.wonRevenue) + "</strong></div>" +
+      '<div class="stat"><span>' + esc(t("dashRevenue")) + "</span><strong>" + verifiedMoney(ws.stats.totals.verifiedRevenueCents, ws.stats.totals.verifiedCurrency) + "</strong></div>" +
       '<div class="stat"><span>' + esc(t("dashConversion")) + "</span><strong>" + ws.stats.totals.conversionRate + "%</strong></div>" +
     "</div>" + homeAdviceHTML() : "") +
     '<div class="copy-wrap offer-line"><div>' +
@@ -907,6 +918,11 @@ document.addEventListener('click', function (e) {
     render();
   } else if (a === 'logout-email') {
     if (window.confirm(t('loginSignOutConfirm'))) runAction(el, async function () {
+      try {
+        await api('/api/auth/logout', { token: state.proToken });
+      } catch (e) {
+        /* clearing local data still signs out this browser */
+      }
       const lang = state.lang;
       localStorage.removeItem(KEY);
       state = defaultState();
@@ -931,6 +947,23 @@ document.addEventListener('click', function (e) {
   } else if (a === 'advice') {
     runAction(el, async function () {
       await api('/api/ai/advice', wsAuth());
+      await reload();
+    });
+  } else if (a === 'int-sync') {
+    const card = el.closest('.int-card');
+    if (card) runAction(el, async function () {
+      const res = await api('/api/integrations/sync', Object.assign(wsAuth(), { provider: card.dataset.provider }));
+      toast(res && res.ok ? res.message : (res && res.message) || t('intSyncFailed'));
+      await reload();
+    });
+  } else if (a === 'conv-followup') {
+    const conv = ws.conversations.find(function (x) { return x.id === el.dataset.id; });
+    if (!conv) return;
+    const text = window.prompt(t('followUpPrompt'), '');
+    if (!text || !text.trim()) return;
+    runAction(el, async function () {
+      await api('/api/conversations/followup', Object.assign(wsAuth(), { id: conv.id, message: text.trim() }));
+      toast(t('followUpSent'));
       await reload();
     });
   } else if (a === 'int-save') {
@@ -959,7 +992,7 @@ document.addEventListener('click', function (e) {
     });
   } else if (a === 'delete-data') {
     if (window.confirm(t('deleteConfirm'))) runAction(el, async function () {
-      await api('/api/account/delete', wsAuth());
+      const res = await api('/api/account/delete', wsAuth());
       const lang = state.lang;
       localStorage.removeItem(KEY);
       state = defaultState();
@@ -969,7 +1002,7 @@ document.addEventListener('click', function (e) {
       pendingImage = undefined;
       creativePreview = null;
       crmEditId = "";
-      toast(t('dataDeleted'));
+      toast(res && res.subscriptionCanceled ? t('dataDeletedSub') : t('dataDeleted'));
       await boot();
     });
   } else if (a === 'remove-image') {
@@ -1347,15 +1380,19 @@ function viewAgent() {
 
   const convs = ws.conversations.length
     ? ws.conversations.map(function (c) {
-        const st = c.status === "order" ? t("convStatusOrder") : c.status === "closed" ? t("convStatusClosed") : t("convStatusOpen");
+        const st = c.status === "order" ? t("convStatusOrder") : c.status === "closed" ? t("convStatusClosed") : c.status === "human" ? t("convStatusHuman") : t("convStatusOpen");
         const chLabel = c.channel === "whatsapp" ? t("convWhatsApp") : t("convWebChat");
+        const badgeCls = c.optOut ? " bad" : c.status === "order" || c.status === "human" ? " warn" : c.status === "closed" ? "" : " ok";
         return '<article class="card conv-card"><div class="row-between"><div><h3>' + esc(c.contactName || c.contact || chLabel) + '</h3><p class="muted">' + esc(chLabel) + (c.contact ? " · " + esc(c.contact) : "") + "</p></div>" +
-          '<span class="badge' + (c.status === "order" ? " warn" : c.status === "closed" ? "" : " ok") + '">' + esc(st) + "</span></div>" +
+          '<span class="badge' + badgeCls + '">' + esc(c.optOut ? t("convOptOut") : st) + "</span></div>" +
+          (c.lastError ? '<p class="small-note">' + esc(t("convLastError")) + ": " + esc(c.lastError) + "</p>" : "") +
           '<details class="conv-details"><summary>' + esc(t("convMessages", { count: c.messages.length })) + "</summary>" + c.messages.map(function (m) {
-            return '<div class="chat-msg ' + (m.role === "user" ? "user" : "bot") + '">' + esc(m.text) + "</div>";
+            return '<div class="chat-msg ' + (m.role === "user" ? "user" : "bot") + '">' + esc(m.text) + (m.failed ? ' <em>(' + esc(t("convSendFailed")) + ")</em>" : "") + "</div>";
           }).join("") + "</details>" +
           '<div class="row-actions">' +
             (c.status === "closed" ? '<button class="btn ghost small" data-action="conv-status" data-id="' + esc(c.id) + '" data-status="open">' + esc(t("markOpen")) + "</button>" : '<button class="btn ghost small" data-action="conv-status" data-id="' + esc(c.id) + '" data-status="closed">' + esc(t("markClosed")) + "</button>") +
+            (c.status === "human" ? '<button class="btn soft small" data-action="conv-status" data-id="' + esc(c.id) + '" data-status="open">' + esc(t("markOpen")) + "</button>" : "") +
+            (c.channel === "whatsapp" && !c.optOut ? '<button class="btn soft small" data-action="conv-followup" data-id="' + esc(c.id) + '">' + esc(t("followUpBtn")) + "</button>" : "") +
             (c.leadId ? '<button class="btn soft small" data-action="nav" data-tab="crm">' + esc(t("openLead")) + "</button>" : "") +
           "</div></article>";
       }).join("")
@@ -1434,7 +1471,7 @@ function viewCrm() {
       '<div class="stat"><span>' + esc(t("insEnquiries")) + "</span><strong>" + totals.leads + "</strong></div>" +
       '<div class="stat"><span>' + esc(t("statInTalks")) + "</span><strong>" + (ws.stats.byStatus.interested || 0) + "</strong></div>" +
       '<div class="stat"><span>' + esc(t("insWon")) + "</span><strong>" + totals.won + "</strong></div>" +
-      '<div class="stat"><span>' + esc(t("dashRevenue")) + "</span><strong>" + money(totals.wonRevenue) + "</strong></div>" +
+      '<div class="stat"><span>' + esc(t("dashRevenue")) + "</span><strong>" + verifiedMoney(totals.verifiedRevenueCents, totals.verifiedCurrency) + "</strong></div>" +
     "</div>" + follows + form +
     '<div class="section-title"><h2>' + esc(t("crmPipeline")) + "</h2></div>" +
     '<div class="stack">' + cards + "</div>"
@@ -1472,18 +1509,22 @@ function homeAdviceHTML() {
 function viewInsights() {
   const s = ws.stats;
   const t2 = s.totals;
-  const maxRev = Math.max.apply(null, s.months.map(function (m) { return m.revenue; }).concat([1]));
+  const maxRev = Math.max.apply(null, s.months.map(function (m) { return m.verifiedRevenueCents; }).concat([1]));
   const bars = s.months.map(function (m) {
-    const h = Math.max(4, Math.round((m.revenue / maxRev) * 100));
-    return '<div class="bar-col"><span class="bar-val">' + money(m.revenue) + '</span><div class="bar-track"><i style="height:' + h + '%"></i></div><span class="bar-label">' + esc(String(m.month).slice(2)) + "</span></div>";
+    const h = Math.max(4, Math.round((m.verifiedRevenueCents / maxRev) * 100));
+    return '<div class="bar-col"><span class="bar-val">' + verifiedMoney(m.verifiedRevenueCents, t2.verifiedCurrency) + '</span><div class="bar-track"><i style="height:' + h + '%"></i></div><span class="bar-label">' + esc(String(m.month).slice(2)) + "</span></div>";
   }).join("");
   const prods = s.productStats.length
-    ? '<table class="table"><thead><tr><th>' + esc(t("productCol")) + "</th><th>" + esc(t("insLeadsShort")) + "</th><th>" + esc(t("insWonShort")) + "</th><th>" + esc(t("insRevenue")) + "</th></tr></thead><tbody>" +
-      s.productStats.map(function (p) { return "<tr><td>" + esc(p.name) + "</td><td>" + p.leads + "</td><td>" + p.won + "</td><td>" + money(p.revenue) + "</td></tr>"; }).join("") + "</tbody></table>"
+    ? '<table class="table"><thead><tr><th>' + esc(t("productCol")) + "</th><th>" + esc(t("insLeadsShort")) + "</th><th>" + esc(t("insWonShort")) + "</th><th>" + esc(t("insConvShort")) + "</th><th>" + esc(t("insMarkedWonValue")) + "</th></tr></thead><tbody>" +
+      s.productStats.map(function (p) { return "<tr><td>" + esc(p.name) + "</td><td>" + p.leads + "</td><td>" + p.won + "</td><td>" + p.conversionRate + "%</td><td>" + money(p.markedWonValue) + "</td></tr>"; }).join("") + "</tbody></table>"
     : '<div class="empty">' + esc(t("insNoData")) + "</div>";
+  const verifiedProds = s.verifiedByProduct.length
+    ? '<table class="table"><thead><tr><th>' + esc(t("productCol")) + "</th><th>" + esc(t("insVerifiedOrdersShort")) + "</th><th>" + esc(t("insUnitsShort")) + "</th></tr></thead><tbody>" +
+      s.verifiedByProduct.map(function (p) { return "<tr><td>" + esc(p.name) + "</td><td>" + p.orders + "</td><td>" + p.units + "</td></tr>"; }).join("") + "</tbody></table>"
+    : '<div class="empty">' + esc(t("insNoVerified")) + "</div>";
   const camps = s.campaignStats.length
-    ? '<section class="card"><h2>' + esc(t("insCampaigns")) + '</h2><table class="table"><thead><tr><th>' + esc(t("campList")) + "</th><th>" + esc(t("insLeadsShort")) + "</th><th>" + esc(t("insWonShort")) + "</th><th>" + esc(t("insConvShort")) + "</th><th>" + esc(t("insRevenue")) + "</th></tr></thead><tbody>" +
-      s.campaignStats.map(function (c) { return "<tr><td>" + esc(c.name) + "</td><td>" + c.leads + "</td><td>" + c.won + "</td><td>" + c.conversionRate + "%</td><td>" + money(c.revenue) + "</td></tr>"; }).join("") + "</tbody></table></section>"
+    ? '<section class="card"><h2>' + esc(t("insCampaigns")) + '</h2><table class="table"><thead><tr><th>' + esc(t("campList")) + "</th><th>" + esc(t("insLeadsShort")) + "</th><th>" + esc(t("insWonShort")) + "</th><th>" + esc(t("insConvShort")) + "</th><th>" + esc(t("insMarkedWonValue")) + "</th></tr></thead><tbody>" +
+      s.campaignStats.map(function (c) { return "<tr><td>" + esc(c.name) + "</td><td>" + c.leads + "</td><td>" + c.won + "</td><td>" + c.conversionRate + "%</td><td>" + money(c.markedWonValue) + "</td></tr>"; }).join("") + "</tbody></table></section>"
     : "";
   const adviceAction = hasFeature("advice")
     ? aiConfigured
@@ -1496,15 +1537,19 @@ function viewInsights() {
     '<div class="stat-row four">' +
       '<div class="stat"><span>' + esc(t("insEnquiries")) + "</span><strong>" + t2.leads + "</strong></div>" +
       '<div class="stat"><span>' + esc(t("insWon")) + "</span><strong>" + t2.won + "</strong></div>" +
-      '<div class="stat"><span>' + esc(t("insRevenue")) + "</span><strong>" + money(t2.wonRevenue) + "</strong></div>" +
-      '<div class="stat"><span>' + esc(t("insConversion")) + "</span><strong>" + t2.conversionRate + "%</strong></div>" +
+      '<div class="stat"><span>' + esc(t("insVerifiedOrders")) + "</span><strong>" + t2.verifiedOrders + "</strong></div>" +
+      '<div class="stat"><span>' + esc(t("insRevenue")) + "</span><strong>" + verifiedMoney(t2.verifiedRevenueCents, t2.verifiedCurrency) + "</strong></div>" +
     "</div>" +
+    '<p class="small-note">' + esc(t("insNumbersNote")) + " " + esc(t("insConversionNote", { rate: t2.conversionRate })) + "</p>" +
     '<div class="grid-2">' +
-      '<section class="card"><h2>' + esc(t("insMonthly")) + '</h2><div class="bars">' + bars + "</div></section>" +
-      '<section class="card"><h2>' + esc(t("insPipeline")) + '</h2><p class="big-num">' + money(t2.pipelineValue) + '</p><p class="muted">' + esc(t("statOpen")) + ": " + t2.open + '</p><ul class="follow-list">' +
+      '<section class="card"><h2>' + esc(t("insMonthly")) + '</h2><p class="small-note">' + esc(t("insMonthlyNote")) + '</p><div class="bars">' + bars + "</div></section>" +
+      '<section class="card"><h2>' + esc(t("insPipeline")) + '</h2><p class="big-num">' + money(t2.pipelineValue) + '</p><p class="muted">' + esc(t("statOpen")) + ": " + t2.open + '</p>' +
+        (t2.unverifiedOrders ? '<p class="small-note">' + esc(t("insUnverifiedNote", { count: t2.unverifiedOrders })) + "</p>" : "") +
+        '<ul class="follow-list">' +
         Object.keys(s.byStatus).map(function (k) { return "<li><strong>" + esc(statusLabel(k)) + "</strong><span>" + s.byStatus[k] + "</span></li>"; }).join("") + "</ul></section>" +
     "</div>" +
-    '<section class="card"><h2>' + esc(t("insBest")) + "</h2>" + prods + "</section>" +
+    '<section class="card"><h2>' + esc(t("insVerifiedProducts")) + '</h2>' + verifiedProds + "</section>" +
+    '<section class="card"><h2>' + esc(t("insBest")) + '</h2><p class="small-note">' + esc(t("insManualNote")) + "</p>" + prods + "</section>" +
     camps +
     '<section class="card"><div class="row-between"><h2>' + esc(t("insAdvice")) + "</h2></div>" + adviceAction + adviceHTML() + "</section>"
   );
@@ -1519,6 +1564,7 @@ const INT_PROVIDERS = [
   { id: "facebook", fields: ["pageId", "accessToken"], secrets: ["accessToken"] }
 ];
 const INT_NAMES = { shopify: "Shopify", woocommerce: "WooCommerce", whatsapp: "WhatsApp", instagram: "Instagram", facebook: "Facebook" };
+const INT_AVAIL = { shopify: "Product and order sync available after a successful test.", woocommerce: "Product and order sync available after a successful test.", whatsapp: "Messages and follow-ups work after a successful test. The webhook needs WHATSAPP_APP_SECRET on the server.", instagram: "Connection check only. Reading or sending Instagram messages and publishing posts are not available.", facebook: "Connection check only. Reading or sending Facebook messages and publishing posts are not available." };
 
 function viewIntegrations() {
   const canUse = hasFeature("integrations");
@@ -1530,15 +1576,23 @@ function viewIntegrations() {
       const val = cur && cur.fields && cur.fields[f] ? cur.fields[f] : "";
       return '<label class="field">' + esc(t("intField_" + prov.id + "_" + f)) + '<input class="input" data-field="' + esc(f) + '" type="' + (isSecret ? "password" : "text") + '" value="' + (isSecret ? "" : esc(val)) + '" placeholder="' + esc(isSecret && cur ? t("secretSaved") : "") + '" autocomplete="off"></label>';
     }).join("");
+    const caps = cur && cur.capabilities ? cur.capabilities : {};
+    const canSync = !!(caps.syncProducts && caps.syncOrders);
+    const syncNote = cur && cur.lastSync
+      ? '<p class="small-note">' + esc(t("intLastSync")) + ": " + esc(String(cur.lastSync.at || "").slice(0, 16).replace("T", " ")) + " · " + esc(cur.lastSync.message || (cur.lastSync.ok ? t("intSyncDone") : t("intSyncFailed"))) + "</p>"
+      : "";
     return '<article class="card int-card" data-provider="' + esc(prov.id) + '">' +
       '<div class="row-between"><h3>' + esc(cur ? cur.name : INT_NAMES[prov.id] || prov.id) + "</h3>" +
       (cur ? '<span class="badge ' + (cur.status === "connected" ? "ok" : cur.status === "error" ? "bad" : "") + '">' + esc(status) + "</span>" : "") + "</div>" +
+      (cur && cur.availability ? '<p class="small-note">' + esc(cur.availability) + "</p>" : (INT_AVAIL[prov.id] ? '<p class="small-note">' + esc(INT_AVAIL[prov.id]) + "</p>" : "")) +
       (cur && cur.lastTest ? '<p class="small-note">' + esc(cur.lastTest) + "</p>" : "") +
+      syncNote +
       (!canUse ? '<p class="small-note">' + esc(t("intLocked")) + "</p>" : "") +
       '<div class="stack">' + fields + "</div>" +
       '<div class="row-actions">' +
         '<button class="btn small" data-action="int-test"' + (canUse ? "" : " disabled") + ">" + esc(t("intTest")) + "</button>" +
         '<button class="btn ghost small" data-action="int-save"' + (canUse ? "" : " disabled") + ">" + esc(t("intSave")) + "</button>" +
+        (canSync && cur && cur.status === "connected" ? '<button class="btn soft small" data-action="int-sync">' + esc(t("intSync")) + "</button>" : "") +
         (cur ? '<button class="btn ghost small" data-action="int-delete">' + esc(t("intDelete")) + "</button>" : "") +
       "</div></article>";
   }).join("");
@@ -1811,8 +1865,13 @@ async function boot() {
   }
 
   try {
-    const s = await api("/api/session", { installId: ensureInstallId() });
-    if (s && s.token) state.proToken = s.token;
+    /* The server issues and validates the session. A missing or expired token gets a new anonymous session. */
+    const s = await api("/api/session", { token: state.proToken || "" });
+    if (s && s.token) {
+      state.installId = s.installId || state.installId;
+      state.proToken = s.token;
+      save();
+    }
   } catch (e) {
     wsError = (e && e.message) || t("errGeneric");
   }

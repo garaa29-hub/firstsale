@@ -5,9 +5,11 @@ function makeStore(env) {
   let ready = null;
   function ensure() {
     if (!ready) {
-      ready = env.DB.prepare(
-        "CREATE TABLE IF NOT EXISTS kv (tbl TEXT NOT NULL, id TEXT NOT NULL, owner TEXT, data TEXT NOT NULL, PRIMARY KEY (tbl, id))"
-      ).run().catch(function (e) {
+      ready = env.DB.batch([
+        env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (tbl TEXT NOT NULL, id TEXT NOT NULL, owner TEXT, data TEXT NOT NULL, PRIMARY KEY (tbl, id))"),
+        env.DB.prepare("CREATE INDEX IF NOT EXISTS kv_tbl_owner ON kv (tbl, owner)"),
+        env.DB.prepare("CREATE INDEX IF NOT EXISTS kv_owner ON kv (owner)")
+      ]).catch(function (e) {
         ready = null;
         throw e;
       });

@@ -12,6 +12,7 @@
     { "name": "core/integrations.js", "type": "esm", "path": "core/integrations.js" },
     { "name": "core/pages.js", "type": "esm", "path": "core/pages.js" },
     { "name": "core/payments.js", "type": "esm", "path": "core/payments.js" },
+    { "name": "core/ratelimit.js", "type": "esm", "path": "core/ratelimit.js" },
     { "name": "core/plans.js", "type": "esm", "path": "core/plans.js" }
   ],
   "assetsDirectory": "public",

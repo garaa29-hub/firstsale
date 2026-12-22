@@ -1,10 +1,12 @@
 // FirstSale — Stripe subscriptions, plan entitlements, and billing portal.
+// Every billing action needs the owner from a verified server session.
 import { ApiError } from "./errors.js";
 import { PLANS, PAID_PLANS, PRICE_ENV, LEGACY_CENTS, PRICE_CURRENCY } from "./plans.js";
-import { accountToken, safeEqual, hmacHex } from "./crypto.js";
+import { safeEqual, hmacHex, sha256Hex } from "./crypto.js";
 import { linkEmail } from "./auth.js";
 
 const SESSION_RE = /^cs_[A-Za-z0-9_]+$/;
+const OWNER_RE = /^[A-Za-z0-9_-]{16,80}$/;
 
 function cfg(env) {
   return {
@@ -44,7 +46,7 @@ export function isConfigured(env) {
 /* ---------- Stripe API ---------- */
 async function stripe(env, method, apiPath, params) {
   const c = cfg(env);
-  const init = { method: method, headers: { Authorization: "Bearer " + c.secretKey } };
+  const init = { method: method, headers: { Authorization: "Bearer " + c.secretKey }, signal: AbortSignal.timeout(15000) };
   if (params) {
     init.headers["Content-Type"] = "application/x-www-form-urlencoded";
     init.body = new URLSearchParams(params).toString();
@@ -63,7 +65,9 @@ async function stripe(env, method, apiPath, params) {
   }
   if (!res.ok) {
     const msg = (data.error && data.error.message) || "Payment service error";
-    throw new ApiError(502, "stripe_error", "Payment service error: " + msg);
+    const err = new ApiError(502, "stripe_error", "Payment service error: " + msg);
+    err.stripeStatus = res.status;
+    throw err;
   }
   return data;
 }
@@ -113,29 +117,28 @@ export function baseUrl(env, request) {
 }
 
 /* ---------- entitlements ---------- */
-async function getRecord(store, installId) {
-  return await store.get("entitlements", installId);
+async function getRecord(store, owner) {
+  return await store.get("entitlements", owner);
 }
 
-async function setRecord(store, installId, patch) {
-  const prev = (await getRecord(store, installId)) || {};
+async function setRecord(store, owner, patch) {
+  const prev = (await getRecord(store, owner)) || {};
   const rec = Object.assign({}, prev, patch, { updatedAt: new Date().toISOString() });
-  await store.put("entitlements", installId, installId, rec);
+  await store.put("entitlements", owner, owner, rec);
   return rec;
 }
 
-async function checkOwnerToken(env, installId, token) {
-  const expected = await accountToken(env, installId);
-  return safeEqual(token, expected);
+function checkOwner(owner) {
+  if (typeof owner !== "string" || !OWNER_RE.test(owner)) {
+    throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
+  }
 }
 
 /* ---------- checkout ---------- */
 export async function createCheckout(env, store, opts) {
-  const installId = opts.installId;
+  const owner = opts.owner;
   const plan = opts.plan;
-  if (!(await checkOwnerToken(env, installId, opts.token))) {
-    throw new ApiError(403, "not_owner", "This payment belongs to a different browser.");
-  }
+  checkOwner(owner);
   if (PAID_PLANS.indexOf(plan) === -1) throw new ApiError(400, "bad_plan", "Unknown plan.");
   if (!/^sk_(test|live)_/.test(cfg(env).secretKey)) {
     throw new ApiError(503, "not_configured", "Payments are not set up yet.");
@@ -149,10 +152,10 @@ export async function createCheckout(env, store, opts) {
     locale: opts.lang === "es" ? "es" : "auto",
     "line_items[0][price]": priceId,
     "line_items[0][quantity]": "1",
-    client_reference_id: installId,
-    "metadata[install_id]": installId,
+    client_reference_id: owner,
+    "metadata[install_id]": owner,
     "metadata[plan]": plan,
-    "subscription_data[metadata][install_id]": installId,
+    "subscription_data[metadata][install_id]": owner,
     "subscription_data[metadata][plan]": plan,
     success_url: base + "/?checkout=success&session_id={CHECKOUT_SESSION_ID}",
     cancel_url: base + "/?checkout=cancel"
@@ -187,10 +190,8 @@ function planFromSubscription(env, sub) {
 }
 
 export async function confirmCheckout(env, store, opts) {
-  const installId = opts.installId;
-  if (!(await checkOwnerToken(env, installId, opts.token))) {
-    throw new ApiError(403, "not_owner", "This payment belongs to a different browser.");
-  }
+  const owner = opts.owner;
+  checkOwner(owner);
   if (!isConfigured(env)) throw new ApiError(503, "not_configured", "Payments are not set up yet.");
   if (typeof opts.sessionId !== "string" || !SESSION_RE.test(opts.sessionId)) {
     throw new ApiError(400, "bad_session", "Missing checkout session.");
@@ -200,12 +201,12 @@ export async function confirmCheckout(env, store, opts) {
     "GET",
     "/v1/checkout/sessions/" + encodeURIComponent(opts.sessionId) + "?expand[]=subscription"
   );
-  if (session.client_reference_id !== installId) {
-    throw new ApiError(403, "not_owner", "This payment belongs to a different browser.");
+  if (session.client_reference_id !== owner) {
+    throw new ApiError(403, "not_owner", "This payment belongs to a different account.");
   }
   const metaOwner = session.metadata && session.metadata.install_id;
-  if (metaOwner && metaOwner !== installId) {
-    throw new ApiError(403, "not_owner", "This payment belongs to a different browser.");
+  if (metaOwner && metaOwner !== owner) {
+    throw new ApiError(403, "not_owner", "This payment belongs to a different account.");
   }
   if (session.mode !== "subscription") {
     throw new ApiError(400, "bad_session", "This is not a monthly subscription payment.");
@@ -214,7 +215,7 @@ export async function confirmCheckout(env, store, opts) {
   const sub = await subscriptionFrom(env, session.subscription);
   const status = sub && sub.status ? sub.status : "inactive";
   if (session.payment_status !== "paid" || !(status === "active" || status === "trialing")) {
-    return { pro: false, plan: "free", status: session.payment_status === "paid" ? status : "unpaid", token: "" };
+    return { pro: false, plan: "free", status: session.payment_status === "paid" ? status : "unpaid" };
   }
 
   const paidPlan = planFromSubscription(env, sub);
@@ -224,7 +225,7 @@ export async function confirmCheckout(env, store, opts) {
 
   const customerId = idOf(session.customer) || idOf(sub.customer);
   const paidEmail = (session.customer_details && session.customer_details.email) || session.customer_email || "";
-  await setRecord(store, installId, {
+  await setRecord(store, owner, {
     status: "active",
     plan: paidPlan,
     customerId: customerId,
@@ -233,12 +234,11 @@ export async function confirmCheckout(env, store, opts) {
     email: paidEmail
   });
   /* Tie the plan to the email used at checkout right away. */
-  const linked = await linkEmail(store, paidEmail, installId);
+  const linked = await linkEmail(store, paidEmail, owner);
   return {
     pro: true,
     plan: paidPlan,
     status: "active",
-    token: await accountToken(env, installId),
     email: linked.email,
     emailLinked: linked.linked,
     emailTaken: linked.taken
@@ -247,13 +247,12 @@ export async function confirmCheckout(env, store, opts) {
 
 /* ---------- billing portal ---------- */
 export async function createPortal(env, store, opts) {
+  const owner = opts.owner;
+  checkOwner(owner);
   if (!isConfigured(env)) throw new ApiError(503, "not_configured", "Payments are not set up yet.");
-  if (!(await checkOwnerToken(env, opts.installId, opts.token))) {
-    throw new ApiError(403, "not_owner", "This payment belongs to a different browser.");
-  }
-  const rec = await getRecord(store, opts.installId);
+  const rec = await getRecord(store, owner);
   if (!rec || !rec.customerId) {
-    throw new ApiError(400, "no_customer", "No active payment was found for this browser.");
+    throw new ApiError(400, "no_customer", "No active payment was found for this account.");
   }
   const base = baseUrl(env, opts.request);
   const params = {
@@ -272,31 +271,54 @@ export async function createPortal(env, store, opts) {
   return { url: session.url };
 }
 
+/* Cancel a live subscription when the account is deleted. Returns { canceled }. */
+export async function cancelForDeletion(env, store, owner) {
+  const rec = await getRecord(store, owner);
+  if (!rec || !rec.subscriptionId) return { canceled: false };
+  if (rec.status === "canceled" || rec.status === "incomplete_expired") return { canceled: false };
+  if (!/^sk_(test|live)_/.test(cfg(env).secretKey)) {
+    throw new ApiError(503, "not_configured", "This account has a paid plan, but payments are not set up on the server. Contact support to cancel it before deleting the data.");
+  }
+  try {
+    await stripe(env, "DELETE", "/v1/subscriptions/" + encodeURIComponent(rec.subscriptionId));
+  } catch (e) {
+    const msg = String(e && e.message || "").toLowerCase();
+    if (e && e.stripeStatus === 404) return { canceled: false };
+    if (msg.indexOf("canceled") !== -1 || msg.indexOf("cancel") !== -1) return { canceled: false };
+    throw new ApiError(502, "cancel_failed", "We could not cancel the active subscription, so the data was not deleted. Try again or cancel it from Manage subscription first.");
+  }
+  return { canceled: true };
+}
+
 /* ---------- entitlement check ---------- */
-export async function checkEntitlement(env, store, installId, token) {
-  if (!(await checkOwnerToken(env, installId, token))) {
+export async function checkEntitlement(env, store, owner) {
+  if (typeof owner !== "string" || !OWNER_RE.test(owner)) {
     return { pro: false, plan: "free", status: "none" };
   }
-  const rec = await getRecord(store, installId);
+  const rec = await getRecord(store, owner);
   if (!rec || !rec.subscriptionId) return { pro: false, plan: "free", status: "none" };
 
   let status = rec.status || "inactive";
+  let planId = rec.plan || "";
   if (isConfigured(env)) {
     try {
       const sub = await stripe(env, "GET", "/v1/subscriptions/" + encodeURIComponent(rec.subscriptionId));
       if (sub && sub.status) {
         status = sub.status;
         const paidPlan = planFromSubscription(env, sub);
-        if (paidPlan && paidPlan !== rec.plan) await setRecord(store, installId, { plan: paidPlan });
+        if (paidPlan) planId = paidPlan;
       }
-      if (status !== rec.status) await setRecord(store, installId, { status: status });
     } catch (e) {
       status = rec.status || "inactive";
     }
   }
+  const patch = {};
+  if (status !== rec.status) patch.status = status;
+  if (planId && planId !== rec.plan) patch.plan = planId;
+  if (Object.keys(patch).length) await setRecord(store, owner, patch);
   const active = status === "active" || status === "trialing";
-  const planId = active ? (rec.plan && PLANS[rec.plan] ? rec.plan : "starter") : "free";
-  return { pro: active, plan: planId, status: status };
+  const plan = active ? (planId && PLANS[planId] ? planId : "starter") : "free";
+  return { pro: active, plan: plan, status: status };
 }
 
 /* ---------- webhook ---------- */
@@ -321,9 +343,9 @@ export async function verifyWebhookSignature(rawBody, header, secret) {
   });
 }
 
-async function installForSubscription(env, store, sub) {
+async function ownerForSubscription(env, store, sub) {
   const meta = sub && sub.metadata && sub.metadata.install_id;
-  if (meta && /^[A-Za-z0-9_-]{16,80}$/.test(meta)) return meta;
+  if (meta && OWNER_RE.test(meta)) return meta;
   const subId = idOf(sub);
   const customerId = idOf(sub && sub.customer);
   const rows = await store.list("entitlements");
@@ -350,11 +372,16 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
   }
   const type = event && event.type;
   const obj = (event && event.data && event.data.object) || {};
+  const eventId = String((event && event.id) || "") || "sha256_" + (await sha256Hex(rawText));
+  if (!/^[A-Za-z0-9_]{6,120}$/.test(eventId)) throw new ApiError(400, "bad_event", "Invalid webhook event.");
+  /* Stripe can send the same event more than once. Handle each event ID only once. */
+  const seen = await store.get("stripeEvents", eventId);
+  if (seen) return { received: true, handled: false, duplicate: true };
   let handled = false;
 
   if (type === "checkout.session.completed" || type === "checkout.session.async_payment_succeeded") {
-    const installId = (obj.metadata && obj.metadata.install_id) || obj.client_reference_id;
-    if (obj.payment_status === "paid" && /^[A-Za-z0-9_-]{16,80}$/.test(installId || "")) {
+    const owner = (obj.metadata && obj.metadata.install_id) || obj.client_reference_id;
+    if (obj.payment_status === "paid" && OWNER_RE.test(owner || "")) {
       let plan = (obj.metadata && obj.metadata.plan) || "";
       let status = "active";
       try {
@@ -366,7 +393,7 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
         /* keep metadata plan */
       }
       const paidEmail = (obj.customer_details && obj.customer_details.email) || obj.customer_email || "";
-      await setRecord(store, installId, {
+      await setRecord(store, owner, {
         status: status,
         plan: PLANS[plan] ? plan : "starter",
         customerId: idOf(obj.customer),
@@ -374,7 +401,7 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
         sessionId: obj.id || "",
         email: paidEmail
       });
-      await linkEmail(store, paidEmail, installId);
+      await linkEmail(store, paidEmail, owner);
       handled = true;
     }
   } else if (
@@ -382,11 +409,11 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
     type === "customer.subscription.updated" ||
     type === "customer.subscription.deleted"
   ) {
-    const installId = await installForSubscription(env, store, obj);
-    if (installId) {
-      const prev = (await getRecord(store, installId)) || {};
+    const owner = await ownerForSubscription(env, store, obj);
+    if (owner) {
+      const prev = (await getRecord(store, owner)) || {};
       const plan = planFromSubscription(env, obj) || (obj.metadata && obj.metadata.plan) || prev.plan || "starter";
-      await setRecord(store, installId, {
+      await setRecord(store, owner, {
         status: type === "customer.subscription.deleted" ? "canceled" : obj.status || "inactive",
         plan: PLANS[plan] ? plan : "starter",
         subscriptionId: idOf(obj) || prev.subscriptionId || "",
@@ -394,12 +421,13 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
       });
       handled = true;
     }
-  } else if (type === "invoice.payment_failed") {
+  } else if (type === "invoice.payment_failed" || type === "invoice.payment_action_required") {
+    const subId = idOf(obj.subscription);
     const customerId = idOf(obj.customer);
-    if (customerId) {
+    if (subId || customerId) {
       const rows = await store.list("entitlements");
       const rec = rows.find(function (r) {
-        return r.customerId === customerId;
+        return (subId && r.subscriptionId === subId) || (customerId && r.customerId === customerId);
       });
       if (rec && rec._id) {
         await setRecord(store, rec._id, { status: "past_due" });
@@ -408,6 +436,7 @@ export async function handleWebhook(env, store, rawText, signatureHeader) {
     }
   }
 
+  await store.put("stripeEvents", eventId, "", { type: type || "", handled: handled, at: new Date().toISOString() });
   return { received: true, handled: handled };
 }
 

@@ -12,8 +12,8 @@
   }
   var lang = (document.documentElement.lang || navigator.language || "en").toLowerCase().indexOf("es") === 0 ? "es" : "en";
   var T = {
-    en: { title: "Chat with us", open: "Open chat", send: "Send", placeholder: "Type your message…", hello: "Hi! Ask me about our products." },
-    es: { title: "Habla con nosotros", open: "Abrir chat", send: "Enviar", placeholder: "Escribe tu mensaje…", hello: "¡Hola! Pregúntame por nuestros productos." }
+    en: { title: "Chat with us", open: "Open chat", send: "Send", placeholder: "Type your message…", hello: "Hi! Ask me about our products.", consent: "I agree that my messages and contact details are used to answer my request." },
+    es: { title: "Habla con nosotros", open: "Abrir chat", send: "Enviar", placeholder: "Escribe tu mensaje…", hello: "¡Hola! Pregúntame por nuestros productos.", consent: "Acepto que mis mensajes y datos de contacto se usen para responder a mi solicitud." }
   };
   var tx = T[lang];
 
@@ -40,7 +40,10 @@
     ".fsMsg.bot{align-self:flex-start;background:#fff;border:1px solid #e3e0d6;color:#15231c;border-bottom-left-radius:4px}" +
     "#fsWidgetForm{display:flex;gap:6px;padding:10px;border-top:1px solid #e3e0d6;background:#fff}" +
     "#fsWidgetInput{flex:1;min-width:0;padding:9px 11px;border:1px solid #e3e0d6;border-radius:10px;font:inherit;font-size:14px}" +
-    "#fsWidgetSend{padding:9px 13px;border:0;border-radius:10px;background:#0f7a4b;color:#fff;font:inherit;font-weight:700;font-size:13px;cursor:pointer}";
+    "#fsWidgetSend{padding:9px 13px;border:0;border-radius:10px;background:#0f7a4b;color:#fff;font:inherit;font-weight:700;font-size:13px;cursor:pointer}" +
+    "#fsWidgetSend:disabled{opacity:.5;cursor:not-allowed}" +
+    "#fsWidgetConsentRow{display:flex;gap:6px;align-items:flex-start;padding:8px 12px 0;background:#fff;font-size:11px;line-height:1.35;color:#5f6f66}" +
+    "#fsWidgetConsentRow input{margin-top:2px}";
   document.head.appendChild(css);
 
   var btn = document.createElement("button");
@@ -71,8 +74,21 @@
   send.textContent = tx.send;
   form.appendChild(input);
   form.appendChild(send);
+  var consentRow = document.createElement("label");
+  consentRow.id = "fsWidgetConsentRow";
+  var consentBox = document.createElement("input");
+  consentBox.type = "checkbox";
+  var consentTxt = document.createElement("span");
+  consentTxt.textContent = tx.consent;
+  consentRow.appendChild(consentBox);
+  consentRow.appendChild(consentTxt);
+  send.disabled = true;
+  consentBox.addEventListener("change", function () {
+    send.disabled = !consentBox.checked;
+  });
   panel.appendChild(head);
   panel.appendChild(msgs);
+  panel.appendChild(consentRow);
   panel.appendChild(form);
   document.body.appendChild(btn);
   document.body.appendChild(panel);
@@ -99,12 +115,13 @@
     e.preventDefault();
     var text = input.value.trim();
     if (!text) return;
+    if (!consentBox.checked) return;
     input.value = "";
     addMsg(text, "user");
     fetch(base + "/api/public/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key: key, sessionId: sessionId, message: text, lang: lang })
+      body: JSON.stringify({ key: key, sessionId: sessionId, message: text, lang: lang, consent: consentBox.checked === true })
     })
       .then(function (r) {
         return r.json().then(function (d) {

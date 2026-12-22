@@ -3,14 +3,16 @@ import { ApiError } from "./errors.js";
 import { PLANS, PAID_PLANS, planOf, publicPlans } from "./plans.js";
 import * as payments from "./payments.js";
 import { callAi, parseJson, isAiConfigured } from "./ai.js";
-import { accountToken, safeEqual } from "./crypto.js";
+import { safeEqual, hmacHex, hasUsableSecret } from "./crypto.js";
 import { productPage, campaignPage, messagePage } from "./pages.js";
-import { matchesProvider, maskSummary } from "./integrations.js";
+import { matchesProvider, maskSummary, mergeFields, publicFields, testProvider, syncProvider, validateWooUrl, PROVIDERS } from "./integrations.js";
+import { encryptJson, decryptJson } from "./crypto.js";
 import { isEmailConfigured } from "./email.js";
-import { requestLoginCode, verifyLoginCode, accountEmail } from "./auth.js";
+import { requestLoginCode, verifyLoginCode, accountEmail, createSession, resolveSession, revokeSession, deleteOwnerSessions, newOwner } from "./auth.js";
+import { rateLimit, clientIp } from "./ratelimit.js";
 
-const INSTALL_RE = /^[A-Za-z0-9_-]{16,80}$/;
-const TABLE_TABLES = ["products", "leads", "campaigns", "conversations", "agents", "integrations", "usage", "advice", "entitlements", "sessions"];
+export const TABLE_TABLES = ["products", "leads", "campaigns", "conversations", "agents", "integrations", "usage", "advice", "entitlements", "sessions", "orders", "catalog"];
+const IMPORT_TABLES = ["products", "leads", "campaigns", "conversations", "agents", "integrations", "usage", "advice", "entitlements", "sessions", "orders", "catalog", "identities"];
 
 /* ---------- small helpers ---------- */
 function json(status, obj, cors) {
@@ -75,21 +77,27 @@ function monthKey() {
 }
 
 /* ---------- auth and plan ---------- */
+async function sessionFrom(ctx, body) {
+  let token = body && body.token;
+  if (!token) {
+    const authz = ctx.request.headers.get("authorization") || "";
+    if (/^Bearer\s+/i.test(authz)) token = authz.replace(/^Bearer\s+/i, "").trim();
+  }
+  return await resolveSession(ctx, token);
+}
+
 async function auth(ctx, body) {
-  const installId = body && body.installId;
-  const token = body && body.token;
-  if (typeof installId !== "string" || !INSTALL_RE.test(installId) || typeof token !== "string") {
-    throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
+  const session = await sessionFrom(ctx, body);
+  if (!session) throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
+  /* The browser may send its workspace ID too. It must match the session owner. */
+  if (body && typeof body.installId === "string" && body.installId && body.installId !== session.owner) {
+    throw new ApiError(403, "not_owner", "This session does not belong to that workspace.");
   }
-  const expected = await accountToken(ctx.env, installId);
-  if (!safeEqual(token, expected)) {
-    throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
-  }
-  return installId;
+  return session;
 }
 
 async function planInfo(ctx, owner) {
-  const ent = await payments.checkEntitlement(ctx.env, ctx.store, owner, await accountToken(ctx.env, owner));
+  const ent = await payments.checkEntitlement(ctx.env, ctx.store, owner);
   return { planId: ent.plan || "free", status: ent.status || "none", ent: ent };
 }
 
@@ -148,20 +156,54 @@ function langWord(lang) {
 }
 
 /* ---------- workspace data ---------- */
-function computeStats(leads, campaigns, products, agents) {
+/* Sales numbers separate manual pipeline from verified money.
+   - Leads: people who wrote in or were added by hand.
+   - Won (manual): the owner marked a lead as won. This is not verified revenue.
+   - Verified orders: paid orders synced from a connected store (Shopify or WooCommerce).
+   Only verified orders add up to verified revenue. */
+function computeStats(leads, campaigns, products, agents, orders, catalog) {
+  orders = Array.isArray(orders) ? orders : [];
+  catalog = Array.isArray(catalog) ? catalog : [];
   const byStatus = { new: 0, contacted: 0, interested: 0, won: 0, lost: 0 };
-  let wonRevenue = 0;
+  let markedWonValue = 0;
   let pipeline = 0;
   leads.forEach(function (l) {
     if (byStatus[l.status] === undefined) byStatus[l.status] = 0;
     byStatus[l.status] += 1;
     const value = num(l.value, 0);
-    if (l.status === "won") wonRevenue += value;
+    if (l.status === "won") markedWonValue += value;
     else if (l.status !== "lost") pipeline += value;
   });
   const total = leads.length;
   const wonCount = byStatus.won || 0;
   const conversionRate = total ? Math.round((wonCount / total) * 1000) / 10 : 0;
+
+  const verified = orders.filter(function (o) { return o.verified === true; });
+  let verifiedRevenueCents = 0;
+  const currencies = {};
+  const perProduct = {};
+  const titleByExternal = {};
+  catalog.forEach(function (c) {
+    titleByExternal[c.provider + ":" + c.externalId] = c.title;
+  });
+  verified.forEach(function (o) {
+    verifiedRevenueCents += Math.round(num(o.totalCents, 0));
+    if (o.currency) currencies[o.currency] = true;
+    const seenTitles = {};
+    (Array.isArray(o.items) ? o.items : []).forEach(function (it) {
+      const name = titleByExternal[(o.provider || "") + ":" + it.externalId] || it.title || "Unnamed product";
+      if (!perProduct[name]) perProduct[name] = { name: name, orders: 0, units: 0 };
+      perProduct[name].units += num(it.quantity, 0);
+      if (!seenTitles[name]) {
+        perProduct[name].orders += 1;
+        seenTitles[name] = true;
+      }
+    });
+  });
+  const curList = Object.keys(currencies);
+  const verifiedCurrency = curList.length > 1 ? "MIXED" : curList[0] || "EUR";
+  const verifiedByProduct = Object.keys(perProduct).map(function (k) { return perProduct[k]; })
+    .sort(function (a, b) { return b.orders - a.orders || b.units - a.units; });
 
   const productStats = products.map(function (p) {
     const pLeads = leads.filter(function (l) { return l.productId === p.id; });
@@ -171,10 +213,11 @@ function computeStats(leads, campaigns, products, agents) {
       name: p.name,
       leads: pLeads.length,
       won: pWon.length,
-      revenue: pWon.reduce(function (s, l) { return s + num(l.value, 0); }, 0)
+      markedWonValue: pWon.reduce(function (s, l) { return s + num(l.value, 0); }, 0),
+      conversionRate: pLeads.length ? Math.round((pWon.length / pLeads.length) * 1000) / 10 : 0
     };
   });
-  productStats.sort(function (a, b) { return b.revenue - a.revenue || b.won - a.won; });
+  productStats.sort(function (a, b) { return b.markedWonValue - a.markedWonValue || b.won - a.won; });
 
   const campaignStats = campaigns.map(function (c) {
     const cLeads = leads.filter(function (l) { return l.campaignId === c.id; });
@@ -184,7 +227,7 @@ function computeStats(leads, campaigns, products, agents) {
       name: c.name,
       leads: cLeads.length,
       won: cWon.length,
-      revenue: cWon.reduce(function (s, l) { return s + num(l.value, 0); }, 0),
+      markedWonValue: cWon.reduce(function (s, l) { return s + num(l.value, 0); }, 0),
       conversionRate: cLeads.length ? Math.round((cWon.length / cLeads.length) * 1000) / 10 : 0
     };
   });
@@ -194,7 +237,7 @@ function computeStats(leads, campaigns, products, agents) {
   for (let i = 5; i >= 0; i--) {
     const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
     const key = d.toISOString().slice(0, 7);
-    months.push({ month: key, revenue: 0, won: 0, leads: 0 });
+    months.push({ month: key, leads: 0, won: 0, markedWonValue: 0, verifiedRevenueCents: 0, verifiedOrders: 0 });
   }
   leads.forEach(function (l) {
     const key = String(l.createdAt || "").slice(0, 7);
@@ -203,8 +246,15 @@ function computeStats(leads, campaigns, products, agents) {
     row.leads += 1;
     if (l.status === "won") {
       row.won += 1;
-      row.revenue += num(l.value, 0);
+      row.markedWonValue += num(l.value, 0);
     }
+  });
+  verified.forEach(function (o) {
+    const key = String(o.createdAt || "").slice(0, 7);
+    const row = months.find(function (m) { return m.month === key; });
+    if (!row) return;
+    row.verifiedOrders += 1;
+    row.verifiedRevenueCents += Math.round(num(o.totalCents, 0));
   });
 
   const followUps = leads
@@ -217,18 +267,24 @@ function computeStats(leads, campaigns, products, agents) {
       open: total - wonCount - (byStatus.lost || 0),
       won: wonCount,
       conversionRate: conversionRate,
-      wonRevenue: wonRevenue,
+      markedWonValue: markedWonValue,
       pipelineValue: pipeline,
+      verifiedOrders: verified.length,
+      unverifiedOrders: orders.length - verified.length,
+      verifiedRevenueCents: verifiedRevenueCents,
+      verifiedCurrency: verifiedCurrency,
       products: products.length,
       campaigns: campaigns.length,
       conversations: 0,
       published: products.filter(function (p) { return p.published; }).length + campaigns.filter(function (c) { return c.published; }).length,
-      hasAgent: !!(agents && agents.length && agents[0].enabled)
+      hasAgent: !!(agents && agents.length && agents[0].enabled),
+      syncedProducts: catalog.length
     },
     byStatus: byStatus,
     months: months,
     productStats: productStats,
     campaignStats: campaignStats,
+    verifiedByProduct: verifiedByProduct.slice(0, 10),
     followUps: followUps.slice(0, 10)
   };
 }
@@ -245,7 +301,9 @@ async function buildWorkspace(ctx, owner, lang) {
     ctx.store.list("agents", owner),
     ctx.store.list("integrations", owner),
     ctx.store.get("advice", owner),
-    usageOf(ctx, owner)
+    usageOf(ctx, owner),
+    ctx.store.list("orders", owner),
+    ctx.store.list("catalog", owner)
   ]);
   const products = results[0].sort(function (a, b) { return String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")); });
   const leads = results[1].sort(function (a, b) { return String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")); });
@@ -255,8 +313,10 @@ async function buildWorkspace(ctx, owner, lang) {
   const integrations = results[5].map(maskSummary);
   const advice = results[6] || null;
   const counts = results[7] || {};
+  const orders = results[8] || [];
+  const catalog = results[9] || [];
   const agent = agents[0] || null;
-  const stats = computeStats(leads, campaigns, products, agents);
+  const stats = computeStats(leads, campaigns, products, agents, orders, catalog);
   stats.totals.conversations = conversations.length;
 
       return {
@@ -280,6 +340,8 @@ async function buildWorkspace(ctx, owner, lang) {
         status: c.status || "open",
         productId: c.productId || "",
         leadId: c.leadId || "",
+        optOut: !!c.optOut,
+        lastError: c.lastError || "",
         messages: Array.isArray(c.messages) ? c.messages.slice(-40) : [],
         createdAt: c.createdAt,
         updatedAt: c.updatedAt
@@ -632,7 +694,10 @@ async function getOrCreateAgent(ctx, owner) {
   return agent;
 }
 
-function agentSystemPrompt(agent, products, lang) {
+const OPT_OUT_RE = /^\s*(stop|unsubscribe|baja|darme de baja|no mas mensajes|no quiero mas mensajes)\b/i;
+const HANDOFF_RE = /\b(human|real person|(talk|speak) to (a person|someone|a human)|humano|persona real|hablar con (alguien|una persona))\b/i;
+
+function agentSystemPrompt(agent, products, lang, syncedCatalog) {
   const catalog = products.slice(0, 20).map(function (p) {
     return {
       name: p.name,
@@ -642,14 +707,19 @@ function agentSystemPrompt(agent, products, lang) {
       pageHeadline: (p.page && p.page.headline) || ""
     };
   });
+  const storeCatalog = (syncedCatalog || []).filter(function (c) { return c.active !== false; }).slice(0, 30).map(function (c) {
+    return { name: c.title, priceEUR: c.priceCents ? c.priceCents / 100 : 0, store: c.provider };
+  });
   return (
     "You are the AI sales agent for " + (agent.businessName || "this business") + ". " +
     "Write in " + langWord(lang) + ". Tone: " + (agent.tone || "friendly") + ". " +
     "Answer questions about the products with the catalog below. Recommend the best product. Handle objections with honesty. " +
     "When the customer wants to buy, ask for their name and email or phone to confirm the order. Never invent prices, stock or promises. " +
+    "If the customer asks for a person, cannot be helped, or complains, set handoff to true. " +
     "Owner instructions: " + (agent.instructions || "none") + ". " +
-    "Catalog: " + JSON.stringify(catalog) + ". " +
+    "Catalog: " + JSON.stringify({ workspace: catalog, connectedStore: storeCatalog }) + ". " +
     "Return ONLY a JSON object: {\"reply\": string (the message shown to the customer), " +
+    "\"handoff\": boolean (true when a person should take over), " +
     "\"lead\": {\"name\": string, \"contact\": string, \"intent\": string, \"product\": string, \"readyToBuy\": boolean, \"notes\": string}}. " +
     "Use empty strings when the customer did not give the data yet."
   );
@@ -659,12 +729,13 @@ async function agentReply(ctx, opts) {
   const agent = opts.agent;
   const owner = opts.owner;
   const products = await ctx.store.list("products", owner);
+  const catalog = await ctx.store.list("catalog", owner);
   const text = await aiGenerate(
     ctx,
     owner,
     opts.planId,
     {
-      system: agentSystemPrompt(agent, products, opts.lang),
+      system: agentSystemPrompt(agent, products, opts.lang, catalog),
       history: (opts.history || []).slice(-12),
       user: opts.message,
       maxTokens: 700
@@ -672,7 +743,7 @@ async function agentReply(ctx, opts) {
     "agentReplies"
   );
   const g = parseJson(text);
-  if (!g) return { reply: str(text, 2000), lead: null };
+  if (!g) return { reply: str(text, 2000), lead: null, handoff: false };
   const rawLead = g.lead && typeof g.lead === "object" ? g.lead : {};
   const lead = {
     name: str(rawLead.name, 120),
@@ -682,7 +753,7 @@ async function agentReply(ctx, opts) {
     readyToBuy: !!rawLead.readyToBuy,
     notes: str(rawLead.notes, 600)
   };
-  return { reply: str(g.reply, 3000), lead: lead };
+  return { reply: str(g.reply, 3000), lead: lead, handoff: !!g.handoff };
 }
 
 function limitText(lang, key) {
@@ -757,11 +828,44 @@ async function ensureAgentConversation(ctx, owner, channel, sessionId, contactNa
 }
 
 /* ---------- public chat (widget + WhatsApp) ---------- */
+function optOutText(lang) {
+  return lang === "es"
+    ? "Te hemos dado de baja. No recibirás más mensajes. Escribe STOP para confirmar o START para volver a hablar."
+    : "You are opted out. You will not get more messages. Reply START to talk again.";
+}
+
+function optInText(lang) {
+  return lang === "es" ? "Gracias. Volvemos a hablar." : "Thank you. We can talk again.";
+}
+
+function humanHoldingText(lang) {
+  return lang === "es"
+    ? "Gracias. Una persona del equipo te responderá pronto."
+    : "Thank you. A person from the team will reply soon.";
+}
+
+const OPT_IN_RE = /^\s*(start|alta|unstop)\b/i;
+
+/* Shared agent step for web chat and WhatsApp. Returns { reply, lead, handoff, error }.
+   It never throws for AI errors; the caller stores the error so the owner can see failed chats. */
+async function runAgentTurn(ctx, owner, agent, planId, lang, history, message) {
+  if (!isAiConfigured(ctx.env)) return { reply: limitText(lang, "ai_not_configured"), lead: null, handoff: false, error: "ai_not_configured" };
+  try {
+    const out = await agentReply(ctx, { owner: owner, planId: planId, agent: agent, lang: lang, history: history, message: message });
+    return { reply: out.reply, lead: out.lead, handoff: out.handoff, error: "" };
+  } catch (e) {
+    if (e instanceof ApiError && e.code === "limit") return { reply: limitText(lang, "agentReplies"), lead: null, handoff: false, error: "agent_limit" };
+    return { reply: limitText(lang, "ai_error"), lead: null, handoff: false, error: "ai_error" };
+  }
+}
+
 async function publicChat(ctx, body) {
   const key = str(body.key, 60);
   const message = str(body.message, 1500);
   const sessionId = str(body.sessionId, 80);
   if (!key || !message || !sessionId) throw new ApiError(400, "bad_input", "Missing chat data.");
+  if (body.consent !== true) throw new ApiError(400, "consent", "Consent is required to chat.");
+  await rateLimit(ctx, "public_chat", clientIp(ctx.request), 30, 10 * 60 * 1000);
   const agents = await ctx.store.list("agents");
   const agent = agents.find(function (a) { return a.key === key; });
   if (!agent || !agent.enabled) throw new ApiError(404, "no_agent", "The chat is not available.");
@@ -771,39 +875,39 @@ async function publicChat(ctx, body) {
   const planId = pinfo.planId;
 
   const conv = await ensureAgentConversation(ctx, owner, "web", sessionId, str(body.name, 120), str(body.contact, 160), str(body.productId, 40));
-  const userMsg = { role: "user", text: message, at: new Date().toISOString() };
-  conv.messages = (conv.messages || []).concat(userMsg);
+  const now = new Date().toISOString();
+  conv.messages = (conv.messages || []).concat({ role: "user", text: message, at: now });
 
   let reply = "";
-  let lead = null;
-  if (!isAiConfigured(ctx.env)) {
-    reply = limitText(lang, "ai_not_configured");
+  if (OPT_OUT_RE.test(message)) {
+    conv.optOut = true;
+    conv.status = "closed";
+    conv.lastError = "";
+    reply = optOutText(lang);
+  } else if (OPT_IN_RE.test(message)) {
+    conv.optOut = false;
+    conv.status = "open";
+    reply = optInText(lang);
+  } else if (conv.optOut) {
+    reply = optOutText(lang);
+  } else if (conv.status === "human") {
+    /* The owner took over this chat. Save the message and wait for a person. */
+    reply = humanHoldingText(lang);
+  } else if (HANDOFF_RE.test(message)) {
+    conv.status = "human";
+    conv.lastError = "";
+    reply = humanHoldingText(lang);
   } else {
-    const counts = await usageOf(ctx, owner);
-    if ((counts.agentReplies || 0) >= PLANS[planId].limits.agentReplies) {
-      reply = limitText(lang, "agentReplies");
-    } else {
-      try {
-        const out = await agentReply(ctx, {
-          owner: owner,
-          planId: planId,
-          agent: agent,
-          lang: lang,
-          history: conv.messages.slice(0, -1),
-          message: message
-        });
-        reply = out.reply;
-        lead = out.lead;
-      } catch (e) {
-        if (e instanceof ApiError && e.code === "limit") reply = limitText(lang, "agentReplies");
-        else reply = limitText(lang, "ai_error");
-      }
-    }
+    const out = await runAgentTurn(ctx, owner, agent, planId, lang, conv.messages.slice(0, -1), message);
+    reply = out.reply;
+    conv.lastError = out.error ? "Last reply failed: " + out.error : "";
+    if (out.handoff) conv.status = "human";
+    else if (out.lead && out.lead.readyToBuy) conv.status = "order";
+    await captureAgentLead(ctx, owner, planId, conv, out.lead, "Website chat");
   }
+  if (conv.status !== "closed" && conv.status !== "human" && conv.status !== "order") conv.status = "open";
   conv.messages.push({ role: "assistant", text: reply, at: new Date().toISOString() });
   conv.updatedAt = new Date().toISOString();
-  conv.status = lead && lead.readyToBuy ? "order" : conv.status || "open";
-  await captureAgentLead(ctx, owner, planId, conv, lead, "Website chat");
   await ctx.store.put("conversations", conv.id, owner, conv);
   return { reply: reply, conversationId: conv.id };
 }
@@ -811,6 +915,7 @@ async function publicChat(ctx, body) {
 /* ---------- public lead form ---------- */
 async function publicLead(ctx, body) {
   if (body.consent !== true) throw new ApiError(400, "consent", "Consent is required.");
+  await rateLimit(ctx, "public_lead", clientIp(ctx.request), 15, 10 * 60 * 1000);
   const slug = str(body.slug, 40);
   const type = body.type === "campaign" ? "campaign" : "product";
   const name = str(body.name, 120);
@@ -866,27 +971,47 @@ async function publicLead(ctx, body) {
 }
 
 /* ---------- WhatsApp (Meta Cloud API) ---------- */
+function whatsappReady(env) {
+  return !!((env.WHATSAPP_VERIFY_TOKEN || "").trim() && (env.WHATSAPP_APP_SECRET || "").trim());
+}
+
 async function whatsappGet(ctx, url) {
   const token = (ctx.env.WHATSAPP_VERIFY_TOKEN || "").trim();
   const mode = url.searchParams.get("hub.mode");
   const verify = url.searchParams.get("hub.verify_token");
   const challenge = url.searchParams.get("hub.challenge") || "";
-  if (!token) return json(503, { error: "WhatsApp is not set up yet." });
+  if (!whatsappReady(ctx.env)) return json(503, { error: "WhatsApp is not configured. Add WHATSAPP_VERIFY_TOKEN and WHATSAPP_APP_SECRET on the server." });
   if (mode === "subscribe" && verify && safeEqual(verify, token)) {
     return new Response(challenge, { status: 200, headers: { "Content-Type": "text/plain" } });
   }
   return json(403, { error: "Forbidden." });
 }
 
+async function sendWhatsapp(env, phoneId, accessToken, to, text) {
+  const base = String(env.WHATSAPP_API_BASE || "https://graph.facebook.com/v21.0").replace(/\/+$/, "");
+  try {
+    const res = await fetch(base + "/" + encodeURIComponent(phoneId) + "/messages", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + accessToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ messaging_product: "whatsapp", to: to, type: "text", text: { body: text } }),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) return { ok: false, error: "WhatsApp send failed (status " + res.status + ")" };
+    return { ok: true, error: "" };
+  } catch (e) {
+    return { ok: false, error: "WhatsApp send failed (network error)" };
+  }
+}
+
 async function whatsappPost(ctx, request) {
   const raw = await readText(request, 512 * 1024);
   const appSecret = (ctx.env.WHATSAPP_APP_SECRET || "").trim();
-  if (appSecret) {
-    const header = request.headers.get("x-hub-signature-256") || "";
-    const { hmacHex } = await import("./crypto.js");
-    const expected = "sha256=" + (await hmacHex(appSecret, raw));
-    if (!safeEqual(header, expected)) return json(403, { error: "Bad signature." });
-  }
+  /* The signature check is mandatory. No secret means no webhook. */
+  if (!whatsappReady(ctx.env)) return json(503, { error: "WhatsApp is not configured." });
+  const header = request.headers.get("x-hub-signature-256") || "";
+  const expected = "sha256=" + (await hmacHex(appSecret, raw));
+  if (!header || !safeEqual(header, expected)) return json(403, { error: "Bad signature." });
+  await rateLimit(ctx, "whatsapp_webhook", clientIp(ctx.request), 300, 10 * 60 * 1000).catch(function () { /* Meta retries later */ });
   let payload;
   try {
     payload = JSON.parse(raw);
@@ -919,60 +1044,63 @@ async function whatsappPost(ctx, request) {
         const owner = match._owner;
         for (const m of msgs) {
           if (m.type !== "text" || !m.text || !m.text.body || !m.from) continue;
-          const agent = await getOrCreateAgent(ctx, owner);
-          if (!agent.businessName) {
-            const biz = await ctx.store.get("agents", owner);
-            if (biz && !biz.businessName) biz.businessName = "";
-          }
-          const lang = agent.lang === "en" ? "en" : "es";
-          const pinfo = await planInfo(ctx, owner);
-          const planId = pinfo.planId;
-          const conv = await ensureAgentConversation(ctx, owner, "whatsapp", String(m.from), "", "+" + String(m.from), "");
-          conv.messages = (conv.messages || []).concat({ role: "user", text: str(m.text.body, 1500), at: new Date().toISOString() });
-          let reply = "";
-          let lead = null;
-          if (!isAiConfigured(ctx.env)) {
-            reply = limitText(lang, "ai_not_configured");
-          } else {
-            const counts = await usageOf(ctx, owner);
-            if ((counts.agentReplies || 0) >= PLANS[planId].limits.agentReplies) {
-              reply = limitText(lang, "agentReplies");
-            } else {
-              try {
-                const out = await agentReply(ctx, {
-                  owner: owner,
-                  planId: planId,
-                  agent: agent,
-                  lang: lang,
-                  history: conv.messages.slice(0, -1),
-                  message: m.text.body
-                });
-                reply = out.reply;
-                lead = out.lead;
-              } catch (e) {
-                reply = limitText(lang, "ai_error");
-              }
-            }
-          }
-          conv.messages.push({ role: "assistant", text: reply, at: new Date().toISOString() });
-          conv.updatedAt = new Date().toISOString();
-          conv.status = lead && lead.readyToBuy ? "order" : conv.status || "open";
-          await captureAgentLead(ctx, owner, planId, conv, lead, "WhatsApp");
-          await ctx.store.put("conversations", conv.id, owner, conv);
+          const msgId = String(m.id || "");
+          if (!/^[A-Za-z0-9_.-]{4,120}$/.test(msgId)) continue;
+          const dedupeId = owner + ":" + msgId;
+          /* Meta can deliver the same message twice. Keep each message ID only once. */
+          if (await ctx.store.get("waMessages", dedupeId)) continue;
+          await ctx.store.put("waMessages", dedupeId, owner, { at: new Date().toISOString() });
           try {
-            await fetch("https://graph.facebook.com/v21.0/" + encodeURIComponent(phoneId) + "/messages", {
-              method: "POST",
-              headers: { Authorization: "Bearer " + fields.accessToken, "Content-Type": "application/json" },
-              body: JSON.stringify({ messaging_product: "whatsapp", to: m.from, type: "text", text: { body: reply } })
-            });
+            const agent = await getOrCreateAgent(ctx, owner);
+            const lang = agent.lang === "en" ? "en" : "es";
+            const pinfo = await planInfo(ctx, owner);
+            const planId = pinfo.planId;
+            const conv = await ensureAgentConversation(ctx, owner, "whatsapp", String(m.from), "", "+" + String(m.from), "");
+            const body = str(m.text.body, 1500);
+            conv.messages = (conv.messages || []).concat({ role: "user", text: body, at: new Date().toISOString() });
+            let reply = "";
+            if (OPT_OUT_RE.test(body)) {
+              conv.optOut = true;
+              conv.status = "closed";
+              conv.lastError = "";
+              reply = optOutText(lang);
+            } else if (OPT_IN_RE.test(body)) {
+              conv.optOut = false;
+              conv.status = "open";
+              reply = optInText(lang);
+            } else if (conv.optOut) {
+              /* Respect the opt-out: no reply, no AI call. */
+              conv.updatedAt = new Date().toISOString();
+              await ctx.store.put("conversations", conv.id, owner, conv);
+              continue;
+            } else if (conv.status === "human") {
+              reply = humanHoldingText(lang);
+            } else if (HANDOFF_RE.test(body)) {
+              conv.status = "human";
+              conv.lastError = "";
+              reply = humanHoldingText(lang);
+            } else {
+              const out = await runAgentTurn(ctx, owner, agent, planId, lang, conv.messages.slice(0, -1), body);
+              reply = out.reply;
+              conv.lastError = out.error ? "Last reply failed: " + out.error : "";
+              if (out.handoff) conv.status = "human";
+              else if (out.lead && out.lead.readyToBuy) conv.status = "order";
+              await captureAgentLead(ctx, owner, planId, conv, out.lead, "WhatsApp");
+            }
+            if (conv.status !== "closed" && conv.status !== "human" && conv.status !== "order") conv.status = "open";
+            const sent = await sendWhatsapp(ctx.env, phoneId, fields.accessToken, m.from, reply);
+            if (!sent.ok) conv.lastError = sent.error;
+            conv.messages.push({ role: "assistant", text: reply, at: new Date().toISOString(), failed: !sent.ok });
+            conv.updatedAt = new Date().toISOString();
+            await ctx.store.put("conversations", conv.id, owner, conv);
           } catch (e) {
-            /* Meta will retry or the owner sees the message in the inbox. */
+            console.error("WhatsApp message error:", e && (e.code || e.message || "unknown"));
           }
         }
       }
     }
   } catch (e) {
-    console.error("WhatsApp webhook error:", e && e.message);
+    console.error("WhatsApp webhook error:", e && (e.code || e.message || "unknown"));
   }
   return json(200, { received: true });
 }
@@ -987,12 +1115,10 @@ async function decryptIntegration(env, row) {
 
 /* ---------- account data rights ---------- */
 async function exportAccount(ctx, owner) {
-  const out = { exportedAt: new Date().toISOString(), installId: owner, email: await accountEmail(ctx, owner) };
+  const out = { exportedAt: new Date().toISOString(), accountId: owner, email: await accountEmail(ctx, owner) };
   for (const table of TABLE_TABLES) {
     if (table === "integrations") {
       out.integrations = (await ctx.store.list("integrations", owner)).map(maskSummary);
-    } else if (table === "sessions") {
-      continue;
     } else {
       out[table] = await ctx.store.list(table, owner);
     }
@@ -1000,7 +1126,10 @@ async function exportAccount(ctx, owner) {
   return out;
 }
 
+/* Deletes all workspace data and cancels a live Stripe subscription first.
+   If Stripe cannot be reached, nothing is deleted and the user sees a clear error. */
 async function deleteAccount(ctx, owner) {
+  const cancel = await payments.cancelForDeletion(ctx.env, ctx.store, owner);
   const products = await ctx.store.list("products", owner);
   for (const p of products) {
     if (p.imageKey) {
@@ -1013,6 +1142,10 @@ async function deleteAccount(ctx, owner) {
       if (row._id) await ctx.store.del(table, row._id);
     }
   }
+  const extra = await ctx.store.list("waMessages", owner);
+  for (const row of extra) {
+    if (row._id) await ctx.store.del("waMessages", row._id);
+  }
   const identities = await ctx.store.list("identities", owner);
   for (const row of identities) {
     if (row._id) await ctx.store.del("identities", row._id);
@@ -1021,7 +1154,8 @@ async function deleteAccount(ctx, owner) {
   for (const row of codes) {
     if (row.owner === owner && row._id) await ctx.store.del("loginCodes", row._id);
   }
-  return { ok: true };
+  await deleteOwnerSessions(ctx, owner);
+  return { ok: true, subscriptionCanceled: cancel.canceled };
 }
 
 /* ---------- API router ---------- */
@@ -1035,31 +1169,47 @@ async function handleApi(ctx, pathname) {
       paymentsConfigured: payments.isConfigured(ctx.env),
       aiConfigured: isAiConfigured(ctx.env),
       emailConfigured: isEmailConfigured(ctx.env),
+      whatsappConfigured: whatsappReady(ctx.env),
+      serverConfigured: hasUsableSecret(ctx.env),
       planPrices: available,
       plans: publicPlans()
     });
   }
   if (pathname === "/api/auth/request-code" && method === "POST") {
     const body = await readJson(req);
-    return json(200, await requestLoginCode(ctx, body));
+    const session = await sessionFrom(ctx, body);
+    if (!session) throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
+    await rateLimit(ctx, "auth_request", clientIp(req), 10, 10 * 60 * 1000);
+    return json(200, await requestLoginCode(ctx, body, session));
   }
   if (pathname === "/api/auth/verify-code" && method === "POST") {
     const body = await readJson(req);
-    return json(200, await verifyLoginCode(ctx, body));
+    const session = await sessionFrom(ctx, body);
+    if (!session) throw new ApiError(401, "bad_session", "Session expired. Reload the page.");
+    await rateLimit(ctx, "auth_verify", clientIp(req), 20, 10 * 60 * 1000);
+    return json(200, await verifyLoginCode(ctx, body, session));
+  }
+  if (pathname === "/api/auth/logout" && method === "POST") {
+    const body = await readJson(req);
+    const session = await sessionFrom(ctx, body);
+    if (session) await revokeSession(ctx, session);
+    return json(200, { ok: true });
   }
   if (pathname === "/api/session" && method === "POST") {
     const body = await readJson(req);
-    if (typeof body.installId !== "string" || !INSTALL_RE.test(body.installId)) {
-      throw new ApiError(400, "bad_install", "Missing browser ID.");
-    }
-    return json(200, { token: await accountToken(ctx.env, body.installId) });
+    await rateLimit(ctx, "session_new", clientIp(req), 120, 10 * 60 * 1000);
+    /* Reuse the caller's live session when it exists. Otherwise start a new anonymous workspace. */
+    const existing = await sessionFrom(ctx, body);
+    if (existing) return json(200, { installId: existing.owner, token: body.token, email: existing.email });
+    const owner = newOwner();
+    const fresh = await createSession(ctx, owner, "");
+    return json(200, { installId: owner, token: fresh.token, email: "" });
   }
   if (pathname === "/api/entitlement" && method === "POST") {
     const body = await readJson(req);
-    if (typeof body.installId !== "string" || !INSTALL_RE.test(body.installId)) {
-      return json(200, { pro: false, plan: "free", status: "none" });
-    }
-    return json(200, await payments.checkEntitlement(ctx.env, ctx.store, body.installId, body.token || ""));
+    const session = await sessionFrom(ctx, body);
+    if (!session) return json(200, { pro: false, plan: "free", status: "none" });
+    return json(200, await payments.checkEntitlement(ctx.env, ctx.store, session.owner));
   }
   if (pathname === "/api/stripe/webhook" && method === "POST") {
     const raw = await readText(req, 1024 * 1024);
@@ -1067,9 +1217,10 @@ async function handleApi(ctx, pathname) {
   }
   if (pathname === "/api/checkout" && method === "POST") {
     const body = await readJson(req);
+    const session = await auth(ctx, body);
+    await rateLimit(ctx, "checkout", session.owner, 10, 60 * 1000);
     return json(200, await payments.createCheckout(ctx.env, ctx.store, {
-      installId: body.installId,
-      token: body.token,
+      owner: session.owner,
       plan: body.plan,
       lang: body.lang,
       request: req
@@ -1077,17 +1228,20 @@ async function handleApi(ctx, pathname) {
   }
   if (pathname === "/api/checkout/confirm" && method === "POST") {
     const body = await readJson(req);
-    return json(200, await payments.confirmCheckout(ctx.env, ctx.store, { sessionId: body.sessionId, installId: body.installId, token: body.token }));
+    const session = await auth(ctx, body);
+    return json(200, await payments.confirmCheckout(ctx.env, ctx.store, { sessionId: body.sessionId, owner: session.owner }));
   }
   if (pathname === "/api/portal" && method === "POST") {
     const body = await readJson(req);
-    return json(200, await payments.createPortal(ctx.env, ctx.store, { installId: body.installId, token: body.token, lang: body.lang, request: req }));
+    const session = await auth(ctx, body);
+    return json(200, await payments.createPortal(ctx.env, ctx.store, { owner: session.owner, lang: body.lang, request: req }));
   }
 
-  /* ----- everything below needs an account token ----- */
+  /* ----- everything below needs a verified session ----- */
   if (method !== "POST") throw new ApiError(404, "not_found", "Not found.");
   const body = await readJson(req);
-  const owner = await auth(ctx, body);
+  const session = await auth(ctx, body);
+  const owner = session.owner;
   const pinfo = await planInfo(ctx, owner);
   const planId = pinfo.planId;
 
@@ -1098,6 +1252,7 @@ async function handleApi(ctx, pathname) {
     return json(200, { product: await saveProduct(ctx, owner, planId, body) });
   }
   if (pathname === "/api/products/generate") {
+    await rateLimit(ctx, "ai", owner, 30, 60 * 1000);
     return json(200, { product: await generateProduct(ctx, owner, planId, body) });
   }
   if (pathname === "/api/products/delete") {
@@ -1110,9 +1265,11 @@ async function handleApi(ctx, pathname) {
     return json(200, { ok: true });
   }
   if (pathname === "/api/ai/acquisition") {
+    await rateLimit(ctx, "ai", owner, 30, 60 * 1000);
     return json(200, { product: await generateAcquisition(ctx, owner, planId, body) });
   }
   if (pathname === "/api/ai/advice") {
+    await rateLimit(ctx, "ai", owner, 30, 60 * 1000);
     const ws = await buildWorkspace(ctx, owner, body.lang);
     return json(200, { advice: await generateAdvice(ctx, owner, planId, body, ws) });
   }
@@ -1126,6 +1283,7 @@ async function handleApi(ctx, pathname) {
     return json(200, { ok: true });
   }
   if (pathname === "/api/campaigns/generate") {
+    await rateLimit(ctx, "ai", owner, 30, 60 * 1000);
     return json(200, { campaign: await generateCampaign(ctx, owner, planId, body) });
   }
   if (pathname === "/api/campaigns/save") {
@@ -1153,12 +1311,41 @@ async function handleApi(ctx, pathname) {
   if (pathname === "/api/conversations/update") {
     const conv = await ctx.store.get("conversations", str(body.id, 40));
     if (!conv || conv._owner !== owner) throw new ApiError(404, "not_found", "Conversation not found.");
-    if (["open", "order", "closed"].indexOf(body.status) !== -1) conv.status = body.status;
+    if (["open", "order", "closed", "human"].indexOf(body.status) !== -1) conv.status = body.status;
     conv.updatedAt = new Date().toISOString();
     await ctx.store.put("conversations", conv.id, owner, conv);
     return json(200, { ok: true });
   }
-  if (pathname === "/api/integrations/save" || pathname === "/api/integrations/test" || pathname === "/api/integrations/delete") {
+  if (pathname === "/api/conversations/followup") {
+    /* Owner-sent follow-up. Only on WhatsApp chats that did not opt out, to a verified number. */
+    const conv = await ctx.store.get("conversations", str(body.id, 40));
+    if (!conv || conv._owner !== owner) throw new ApiError(404, "not_found", "Conversation not found.");
+    if (conv.channel !== "whatsapp") throw new ApiError(400, "bad_channel", "Follow-ups are only available for WhatsApp conversations.");
+    if (conv.optOut) throw new ApiError(409, "opted_out", "This customer opted out. You cannot send more messages.");
+    const text = str(body.message, 900);
+    if (!text) throw new ApiError(400, "bad_input", "Write the follow-up message.");
+    const phone = String(conv.contact || "").replace(/[^0-9]/g, "");
+    if (phone.length < 8 || phone.length > 15) throw new ApiError(400, "bad_contact", "This conversation has no valid phone number.");
+    await rateLimit(ctx, "followup", owner, 20, 10 * 60 * 1000);
+    const last = (conv.messages || []).slice(-1)[0];
+    if (last && last.followUp && last.text === text && Date.now() - Date.parse(last.at || 0) < 5 * 60 * 1000) {
+      throw new ApiError(409, "duplicate", "This message was just sent. Change the text or wait.");
+    }
+    const integration = await ctx.store.get("integrations", owner + ":whatsapp");
+    if (!integration || integration.status !== "connected") throw new ApiError(409, "not_connected", "Test and connect WhatsApp first.");
+    const fields = await decryptIntegration(ctx.env, integration);
+    if (!fields || !fields.phoneNumberId || !fields.accessToken) throw new ApiError(409, "not_connected", "WhatsApp credentials are missing. Save and test them again.");
+    const sent = await sendWhatsapp(ctx.env, fields.phoneNumberId, fields.accessToken, phone, text);
+    const msg = { role: "assistant", text: text, at: new Date().toISOString(), followUp: true, failed: !sent.ok };
+    conv.messages = (conv.messages || []).concat(msg);
+    if (!sent.ok) conv.lastError = sent.error;
+    else conv.lastError = "";
+    conv.updatedAt = new Date().toISOString();
+    await ctx.store.put("conversations", conv.id, owner, conv);
+    if (!sent.ok) throw new ApiError(502, "send_failed", sent.error + ". Try again.");
+    return json(200, { ok: true, message: msg });
+  }
+  if (pathname === "/api/integrations/save" || pathname === "/api/integrations/test" || pathname === "/api/integrations/delete" || pathname === "/api/integrations/sync") {
     const provider = str(body.provider, 40);
     if (!matchesProvider(provider)) throw new ApiError(400, "bad_provider", "Unknown integration.");
     const existing = await ctx.store.get("integrations", owner + ":" + provider);
@@ -1170,7 +1357,6 @@ async function handleApi(ctx, pathname) {
       throw new ApiError(403, "limit", "Integrations need the Starter plan or higher. Open Billing to upgrade.");
     }
     const existingFields = existing ? await decryptIntegration(ctx.env, existing) : null;
-    const { mergeFields, testProvider, summarize, publicFields } = await import("./integrations.js");
     if (pathname === "/api/integrations/save") {
       if (!existing) {
         const rows = await ctx.store.list("integrations", owner);
@@ -1179,27 +1365,111 @@ async function handleApi(ctx, pathname) {
         }
       }
       const merged = mergeFields(provider, existingFields || {}, body.fields || {});
-      const { encryptJson } = await import("./crypto.js");
+      if (provider === "woocommerce" && merged.storeUrl) {
+        const v = validateWooUrl(merged.storeUrl);
+        if (!v.ok) throw new ApiError(400, "bad_url", v.message);
+      }
+      if (provider === "shopify" && merged.shopDomain && !/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(merged.shopDomain)) {
+        throw new ApiError(400, "bad_url", "Use a domain like your-store.myshopify.com.");
+      }
+      const changed = JSON.stringify(merged) !== JSON.stringify(existingFields || {});
       const fieldsEnc = await encryptJson(ctx.env, merged);
+      const stillVerified = !!(existing && existing.status === "connected" && !changed);
       const doc = {
         provider: provider,
         fieldsEnc: fieldsEnc,
         publicFields: publicFields(provider, merged),
-        status: existing && existing.status === "connected" ? "connected" : "saved",
-        lastTest: existing ? existing.lastTest || "" : "",
+        status: stillVerified ? "connected" : "saved",
+        lastTest: stillVerified ? existing.lastTest || "" : "",
+        lastSync: stillVerified ? existing.lastSync || null : null,
         updatedAt: new Date().toISOString()
       };
       await ctx.store.put("integrations", owner + ":" + provider, owner, doc);
-      return json(200, { integration: summarize(doc) });
+      return json(200, { integration: maskSummary(doc) });
     }
-    // test
-    const rec = existing || { provider: provider, status: "saved", lastTest: "" };
+    if (!existing) throw new ApiError(400, "not_saved", "Save the connection first.");
     const fields = existingFields || {};
-    const { ok, message } = await testProvider(provider, fields);
-    rec.status = ok ? "connected" : "error";
-    rec.lastTest = message;
-    await ctx.store.put("integrations", owner + ":" + provider, owner, rec);
-    return json(200, { ok: ok, message: message, integration: summarize(rec) });
+    if (pathname === "/api/integrations/test") {
+      await rateLimit(ctx, "int_test", owner, 12, 60 * 1000);
+      const { ok, message } = await testProvider(provider, fields);
+      existing.status = ok ? "connected" : "error";
+      existing.lastTest = message;
+      existing.updatedAt = new Date().toISOString();
+      await ctx.store.put("integrations", owner + ":" + provider, owner, existing);
+      return json(200, { ok: ok, message: message, integration: maskSummary(existing) });
+    }
+    /* sync */
+    const info = PROVIDERS[provider];
+    if (!info || !info.sync) throw new ApiError(400, "no_sync", "This provider does not support data sync.");
+    if (existing.status !== "connected") throw new ApiError(409, "not_connected", "Test the connection first. Sync works only after a successful test.");
+    await rateLimit(ctx, "int_sync", owner, 6, 60 * 1000);
+    const result = await syncProvider(provider, fields);
+    if (!result.ok) {
+      existing.lastSync = { at: new Date().toISOString(), ok: false, message: result.message };
+      await ctx.store.put("integrations", owner + ":" + provider, owner, existing);
+      return json(200, { ok: false, message: result.message, integration: maskSummary(existing) });
+    }
+    const now = new Date().toISOString();
+    const [oldCatalog, oldOrders] = await Promise.all([ctx.store.list("catalog", owner), ctx.store.list("orders", owner)]);
+    const newCatalogIds = {};
+    for (const p of result.products || []) {
+      const ext = String(p.externalId || "").slice(0, 80);
+      if (!ext) continue;
+      const id = owner + ":" + provider + ":" + ext;
+      newCatalogIds[id] = true;
+      await ctx.store.put("catalog", id, owner, {
+        provider: provider,
+        externalId: ext,
+        title: p.title,
+        priceCents: Math.max(0, num(p.priceCents, 0)),
+        currency: p.currency || "",
+        url: String(p.url || "").slice(0, 500),
+        active: p.active !== false,
+        updatedAt: now
+      });
+    }
+    for (const row of oldCatalog) {
+      if (row.provider !== provider || !row._id) continue;
+      if (!newCatalogIds[row._id]) await ctx.store.del("catalog", row._id);
+    }
+    const newOrderIds = {};
+    for (const o of result.orders || []) {
+      const ext = String(o.externalId || "").slice(0, 80);
+      if (!ext) continue;
+      const id = owner + ":" + provider + ":" + ext;
+      newOrderIds[id] = true;
+      const prev = oldOrders.find(function (x) { return x._id === id; });
+      await ctx.store.put("orders", id, owner, {
+        provider: provider,
+        externalId: ext,
+        number: o.number || ext,
+        createdAt: o.createdAt || now,
+        status: o.status || "unknown",
+        paid: o.paid === true,
+        verified: o.paid === true,
+        totalCents: Math.max(0, num(o.totalCents, 0)),
+        currency: o.currency || "",
+        customerName: o.customerName || "",
+        customerEmail: o.customerEmail || "",
+        items: (o.items || []).slice(0, 100),
+        firstSyncedAt: prev && prev.firstSyncedAt || now,
+        updatedAt: now
+      });
+    }
+    /* Orders that disappeared from the store are removed from verified analytics. */
+    for (const row of oldOrders) {
+      if (row.provider !== provider || !row._id) continue;
+      if (!newOrderIds[row._id]) await ctx.store.del("orders", row._id);
+    }
+    existing.lastSync = {
+      at: now,
+      ok: true,
+      message: result.message,
+      products: (result.products || []).length,
+      orders: (result.orders || []).length
+    };
+    await ctx.store.put("integrations", owner + ":" + provider, owner, existing);
+    return json(200, { ok: true, message: result.message, integration: maskSummary(existing) });
   }
   if (pathname === "/api/account/export") {
     return json(200, await exportAccount(ctx, owner));

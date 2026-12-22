@@ -5,6 +5,7 @@
   "description": "FirstSale — find customers and make your first sale.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/api.test.mjs"
   }
 }

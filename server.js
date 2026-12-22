@@ -7,6 +7,16 @@ const PORT = process.env.PORT || 3000;
 const ROOT = path.join(__dirname, "public");
 const corePromise = import("./core/app.js");
 
+/* Production needs a real LICENSE_SECRET. Outside production, a fixed local dev
+   secret lets you start the app without setup. Never use the dev secret in production. */
+const IS_PROD = process.env.NODE_ENV === "production";
+if (IS_PROD && (!process.env.LICENSE_SECRET || process.env.LICENSE_SECRET.trim().length < 32)) {
+  console.error("FirstSale cannot start: set LICENSE_SECRET (at least 32 characters) in production.");
+  process.exit(1);
+}
+if (!IS_PROD && !process.env.LICENSE_SECRET) process.env.FIRSTSALE_DEV_SECRET = "1";
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -96,8 +106,9 @@ function makeFiles() {
   return {
     async get(key) {
       if (!/^[A-Za-z0-9_.-]+$/.test(key)) return null;
-      const file = path.join(uploadsDir(), key);
-      if (!file.startsWith(uploadsDir())) return null;
+      const dir = path.resolve(uploadsDir());
+      const file = path.resolve(dir, key);
+      if (!file.startsWith(dir + path.sep)) return null;
       try {
         const bytes = new Uint8Array(fs.readFileSync(file));
         const ext = key.split(".").pop().toLowerCase();
@@ -135,8 +146,8 @@ function serveStatic(req, res, urlPath) {
   if (urlPath === "/") urlPath = "/index.html";
   if (urlPath === "/privacy") urlPath = "/privacy.html";
 
-  const file = path.join(ROOT, path.normalize(urlPath).replace(/^(\.\.[/\\])+/, ""));
-  if (!file.startsWith(ROOT)) {
+  const file = path.resolve(ROOT, "." + path.normalize(urlPath).replace(/^(\.\.[/\\])+/, ""));
+  if (file !== ROOT && !file.startsWith(ROOT + path.sep)) {
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("Forbidden");
   }
@@ -148,7 +159,9 @@ function serveStatic(req, res, urlPath) {
     }
     res.writeHead(200, {
       "Content-Type": TYPES[path.extname(file)] || "application/octet-stream",
-      "Cache-Control": "no-cache"
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin"
     });
     res.end(req.method === "HEAD" ? undefined : data);
   });
@@ -156,7 +169,12 @@ function serveStatic(req, res, urlPath) {
 
 async function readBody(req) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new Error("body_too_large");
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -191,7 +209,11 @@ const server = http.createServer(async function (req, res) {
     res.writeHead(out.status, outHeaders);
     res.end(req.method === "HEAD" ? undefined : Buffer.from(await out.arrayBuffer()));
   } catch (err) {
-    console.error("Server error:", err);
+    if (err && err.message === "body_too_large") {
+      sendJson(res, 413, { error: "Request is too large." });
+      return;
+    }
+    console.error("Server error:", err && (err.stack || err.message || err));
     sendJson(res, 500, { error: "Server error. Try again." });
   }
 });
